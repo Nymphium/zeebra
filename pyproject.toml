@@ -1,0 +1,15 @@
+[project]
+name = "zeebra"
+version = "0.1.0"
+description = "ボートレースの着順確率モデルと買い方の検証"
+requires-python = ">=3.12"
+dependencies = ["numpy>=2"]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.8"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
