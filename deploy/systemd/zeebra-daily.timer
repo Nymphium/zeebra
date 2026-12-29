@@ -1,0 +1,9 @@
+[Unit]
+Description=Run zeebra daily sync every morning at 07:30 JST
+
+[Timer]
+OnCalendar=*-*-* 07:30:00 Asia/Tokyo
+Persistent=true
+
+[Install]
+WantedBy=timers.target

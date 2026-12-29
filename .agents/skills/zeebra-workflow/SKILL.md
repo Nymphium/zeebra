@@ -23,12 +23,13 @@ disable-model-invocation: true
    - 既記録・締切済みは自動でスキップするため、途中で止まっても同じコマンドで再開できる。早すぎる行しかないレースは再開後に取り直す。
    - 完了条件: 対象日の `data/odds/YYYYMMDD.jsonl` に行が追記されている。
 
-2. **公式の結果ファイルを同期する（翌日以降、数日おきでも可）**
+2. **公式の結果ファイルを同期し、日次の ML 精度・EV 評価キャッシュを更新する（翌日以降、毎朝自動実行可）**
    ```sh
-   uv run python -m zeebra fetch 7
+   uv run python -m zeebra daily 14 7
    ```
-   - 手元にない日（`b*.lzh` / `k*.lzh`）だけ取得する。
-   - 完了条件: オッズを記録した日の `data/kYYMMDD.lzh` と `data/bYYMMDD.lzh` が揃っている。
+   - 手元にない日（`b*.lzh` / `k*.lzh`）だけ取得し、404（未公開）や一時エラーはスキップする。
+   - 評価キャッシュを `data/metrics/`（`daily.jsonl`, `picks.jsonl`, `status.json`）に保存し、ダッシュボード（`uv run streamlit run zeebra/dashboard.py`）で閲覧できる。
+   - 完了条件: オッズを記録した日の `data/kYYMMDD.lzh` と `data/bYYMMDD.lzh` が揃い、`data/metrics/status.json` が更新されている。
 
 3. **件数を確認する**
    - 期待値バックテスト（`p * odds > 閾値`）は、目安として **1〜2週間（1,500〜3,000レース以上）** 溜まってから実施する。

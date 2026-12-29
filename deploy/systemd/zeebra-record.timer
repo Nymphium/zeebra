@@ -1,0 +1,9 @@
+[Unit]
+Description=Start zeebra recorder every morning at 08:00 JST
+
+[Timer]
+OnCalendar=*-*-* 08:00:00 Asia/Tokyo
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,19 +1,19 @@
-"""python -m zeebra fetch 日数 / backtest / ev / odds YYYYMMDD 場 レース / record [YYYYMMDD] [分前]"""
+"""python -m zeebra fetch 日数 / daily [評価日数] / backtest / ev / odds YYYYMMDD 場 レース / record [YYYYMMDD] [分前]"""
 
 import os
 import sys
-import time
-import urllib.request
-from datetime import date, datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 
 from zeebra import bets
+from zeebra.daily import fetch_recent, update_daily_metrics
 from zeebra.ev import evaluate, load_odds, summarize
 from zeebra.model import fit, log_loss
 from zeebra.notify import fit_notifier, notifier, send_discord
 from zeebra.odds import fetch_odds
+from zeebra.predictions import save_prediction
 from zeebra.races import _program, load
 from zeebra.schedule import JST, load_program, parse_schedule, run_schedule
 from zeebra.tickets import TICKETS, ticket_probs
@@ -23,19 +23,20 @@ DATA = Path("data")
 
 def fetch(days):
     """昨日から遡って、手元にない日の番組表と成績を1件ずつ取る。"""
-    DATA.mkdir(exist_ok=True)
-    for back in range(1, days + 1):
-        day = date.today() - timedelta(days=back)
-        for kind in "KB":
-            path = DATA / f"{kind.lower()}{day:%y%m%d}.lzh"
-            if path.exists():
-                continue
-            url = f"https://www1.mbrace.or.jp/od2/{kind}/{day:%Y%m}/{path.name}"
-            request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(request, timeout=60) as response:
-                path.write_bytes(response.read())
-            print(path.name, flush=True)
-            time.sleep(1)
+    return fetch_recent(days, DATA)
+
+
+def daily(lookback_days=14, fetch_days=7):
+    """直近の結果を取得し、日次の ML 精度・EV 検証キャッシュを更新する。"""
+    fetch_result = fetch_recent(fetch_days, DATA)
+    status = update_daily_metrics(DATA, lookback_days=lookback_days, fetch_result=fetch_result)
+    print(
+        f"daily done: result_days={status['total_result_days']} latest={status['latest_result_day']} "
+        f"evaluated={status['evaluated_days']} updated={len(status['updated_days'])} "
+        f"odds={status['odds_races']}R predictions={status['prediction_races']}R",
+        flush=True,
+    )
+    return status
 
 
 def plans(model, races):
@@ -134,16 +135,35 @@ def ev_backtest():
         print(f"| {name} | {r['bets']} | {r['hits']} | {r['cost']} | {r['back']} | {roi} |")
 
 
-def _make_on_odds(day, program_text, webhook):
-    """締切前オッズごとに買い目を通知する関数。Webhook が未設定か、通知用モデルを準備できなければ None。"""
-    if not webhook:
-        return None
+def _make_on_odds(day, program_text, webhook, lead_minutes=5):
+    """締切前オッズごとに予測を保存し、Webhook があれば買い目を通知する関数。"""
     try:
         train = [r for r in load(DATA) if r.day < day[2:]]
         if not train:
             raise ValueError(f"{day} より前の成績が {DATA}/ にありません")
-        return notifier(fit_notifier(train), _program(program_text), lambda text: send_discord(webhook, text))
-    except Exception as err:  # noqa: BLE001 - 通知用モデルの準備に失敗しても、取り直せない当日のオッズは記録する
+        model = fit_notifier(train)
+        train_end_day = max(r.day for r in train)
+        train_races = len(train)
+        send = (lambda text: send_discord(webhook, text)) if webhook else None
+
+        def on_predict(r_day, venue, no, win, picks, scheduled_deadline, page_deadline, notified):
+            save_prediction(
+                DATA / "predictions",
+                r_day,
+                venue,
+                no,
+                win,
+                picks,
+                train_end_day=train_end_day,
+                train_races=train_races,
+                scheduled_deadline=scheduled_deadline,
+                page_deadline=page_deadline,
+                notified=notified,
+                lead_minutes=lead_minutes,
+            )
+
+        return notifier(model, _program(program_text), send, on_predict=on_predict)
+    except Exception as err:  # noqa: BLE001 - 予測用モデルの準備に失敗しても、取り直せない当日のオッズは記録する
         print(f"notify disabled: {type(err).__name__}: {' '.join(str(err).split())}", flush=True)
         return None
 
@@ -151,7 +171,7 @@ def _make_on_odds(day, program_text, webhook):
 def record(day, lead_minutes=5):
     program_text = load_program(day, DATA)
     races = parse_schedule(program_text, day)
-    on_odds = _make_on_odds(day, program_text, os.environ.get("DISCORD_WEBHOOK_URL", ""))
+    on_odds = _make_on_odds(day, program_text, os.environ.get("DISCORD_WEBHOOK_URL", ""), lead_minutes=lead_minutes)
     run_schedule(races, DATA / "odds", lead_minutes=lead_minutes, on_odds=on_odds)
 
 
@@ -159,6 +179,12 @@ if __name__ == "__main__":
     match sys.argv[1:]:
         case ["fetch", days]:
             fetch(int(days))
+        case ["daily"]:
+            daily()
+        case ["daily", lookback]:
+            daily(int(lookback))
+        case ["daily", lookback, fetch_days]:
+            daily(int(lookback), int(fetch_days))
         case ["backtest"]:
             backtest()
         case ["ev"]:

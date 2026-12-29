@@ -1,0 +1,13 @@
+[Unit]
+Description=zeebra pre-deadline odds recorder and live predictor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/works/github/zeebra
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-%h/.config/zeebra/env
+ExecStart=/usr/bin/uv run python -m zeebra record
+Restart=on-failure
+RestartSec=30

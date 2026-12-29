@@ -39,6 +39,7 @@ def test_recordは記録して通知し_再起動しても重ねず_evはその�
     monkeypatch.setattr(main, "run_schedule", partial(run_schedule, now=clock.now, sleep=clock.sleep))
     monkeypatch.setattr("zeebra.odds.datetime", SimpleNamespace(now=clock.now))
     monkeypatch.setattr("zeebra.odds.time", SimpleNamespace(sleep=clock.sleep))
+    monkeypatch.setattr("zeebra.predictions.datetime", SimpleNamespace(now=clock.now))
     serve(monkeypatch, PAGE, ODDS2TF)
 
     main.record("20261230")
@@ -48,10 +49,14 @@ def test_recordは記録して通知し_再起動しても重ねず_evはその�
     assert (row["venue"], row["no"], row["page_deadline"]) == (24, 1, "15:17")
     assert datetime.fromisoformat(row["captured_at"]) == datetime(2026, 12, 30, 15, 12, 2, tzinfo=JST)
     assert len(list((tmp_path / "data/odds/raw/20261230").iterdir())) == 2
+    [pred] = [json.loads(line) for line in (tmp_path / "data/predictions/20261230.jsonl").read_text().splitlines()]
+    assert pred["notified"] is True
+    assert len(pred["win_probs"]) == 6
     [text] = sent
     header, *picks = text.splitlines()
     assert header == "[zeebra 検証用] 20261230 24場 1R（締切 15:17 / 展示・風波なし）"
     assert 1 <= len(picks) <= 3
+    assert len(pred["picks"]) == len(picks)
     tickets = [pick.split(":")[0].split()[-1] for pick in picks]  # "- 2連単 1-3: 100円（…" の "1-3"
     assert all(": 100円（" in pick for pick in picks)
     assert not any("5" in ticket for ticket in tickets)  # 欠場の5号艇は買わない

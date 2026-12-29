@@ -7,17 +7,38 @@
 `uv` と `7z` が必要。
 
 ```sh
-uv run python -m zeebra fetch 120   # 昨日までの120日分を data/ に取得（1日あたり約20秒）
+uv run python -m zeebra fetch 120   # 昨日までの120日分を data/ に取得（未公開日・一時エラーはスキップ）
+uv run python -m zeebra daily       # 直近7日の結果取得と、直近14日の ML 精度・EV 検証キャッシュ更新（data/metrics/）
 uv run python -m zeebra backtest    # 学習と、買い方の比較
 uv run python -m zeebra odds 20261229 24 1  # 1レース分の単勝・複勝・2連単・2連複オッズを data/odds/ に追記
-uv run python -m zeebra record      # 当日の各レースの締切5分前にオッズを記録し（data/odds/YYYYMMDD.jsonl）、通知ルールの買い目を Discord に送る
+uv run python -m zeebra record      # 当日の各レースの締切5分前にオッズと予測を記録（data/odds/・data/predictions/）し、設定時は Discord に通知
 uv run python -m zeebra ev          # 記録したオッズと成績で、通知ルールの買い目を日別に精算
+uv run streamlit run zeebra/dashboard.py  # LAN 内から閲覧できるモニタを起動（http://<ホストIP>:8501）
 uv run pytest
 ```
 
-### record の通知
+### record の予測保存と通知
 
-環境変数 `DISCORD_WEBHOOK_URL` があると、`record` はオッズを記録するたびに、通知ルールに合う買い目を Discord に送る。公式ページの締切予定が番組表より遅くて取り直すことになった早すぎる記録と、ページの締切を過ぎてから取れた記録は通知しない。送信に失敗したときは理由を1行出力し、送り直さずに記録を続ける。
+`record` は起動時に `data/` にある当日より前の成績で締切前モデルを学習し、オッズを記録するたびに予測確率と買い目を `data/predictions/YYYYMMDD.jsonl` に追記する。環境変数 `DISCORD_WEBHOOK_URL` があると、あわせて通知ルールに合う買い目を Discord に送る。公式ページの締切予定が番組表より遅くて取り直すことになった早すぎる記録と、ページの締切を過ぎてから取れた記録は対象にしない。送信に失敗したときは理由を1行出力し、送り直さずに予測ログとオッズの記録を続ける。
+
+### 日次評価（daily）とダッシュボード
+
+`daily [評価日数] [取得日数]` は、未取得の結果（`b*.lzh` / `k*.lzh`）を同期してから、未評価・直近・オッズまたは予測ログが増えた日だけを再評価し、`data/metrics/`（`daily.jsonl`, `picks.jsonl`, `status.json`）に保存する。評価する指標は1着 log-loss（対 艇番平均基準）、1着的中率（対 1号艇固定）、Brier score、3連単（120通り）log-loss、本命確率帯ごとのキャリブレーション、および EV 買い目・保存済みライブ予測の精算結果。
+
+ダッシュボード（`zeebra/dashboard.py`）は全期間の `.lzh` を再読み込みせず、`data/metrics/` と当日の番組表・JSONL だけを表示する。`.streamlit/config.toml` で `0.0.0.0:8501` にバインドしているため、LAN 内の他端末から `http://<ホストのIP>:8501` で開ける。
+
+### 自動化（systemd user timer）
+
+`deploy/systemd/` に毎朝の同期・記録とダッシュボード常駐のユニット雛形を置いてある。`WorkingDirectory` と `ExecStart` の `uv` パスを環境に合わせて調整してから有効化する。
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp deploy/systemd/zeebra-* ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now zeebra-daily.timer zeebra-record.timer zeebra-dashboard.service
+```
+
+Discord 通知を使う場合は `~/.config/zeebra/env` に `DISCORD_WEBHOOK_URL=...` を置く。
 
 通知ルール: 単勝・複勝・2連単・2連複のうち、的中確率が10%以上で、`確率 × オッズ > 1.05`（複勝は下限オッズ）の買い目を、期待値の高い順に1レース最大3点、各100円。
 

@@ -19,10 +19,13 @@ class FixedModel:
     """どのレースにも同じ1着確率を返すモデル。単勝の的中確率は1着確率そのもの。"""
 
     def __init__(self, win):
-        self.win = np.array([win])
+        self._win = np.array([win])
+
+    def win(self, races):
+        return np.repeat(self._win, len(races), axis=0)
 
     def orders(self, races):
-        return order_probs(np.repeat(self.win, len(races), axis=0))
+        return order_probs(self.win(races))
 
 
 MODEL = FixedModel([0.5, 0.2, 0.09, 0.09, 0.06, 0.06])
@@ -132,8 +135,9 @@ def _record(monkeypatch, load, webhook="https://example.com/hook"):
     return kwargs["on_odds"]
 
 
-def test_recordは当日より前の成績で学習し_買い目をWebhookへ送る(monkeypatch):
+def test_recordは当日より前の成績で学習し_買い目をWebhookへ送る(tmp_path, monkeypatch):
     days, trained, sent = ["261228", "261229", "261230", "261231"], [], []
+    monkeypatch.setattr(main, "DATA", tmp_path / "data")
     monkeypatch.setattr(main, "fit_notifier", lambda train: trained.append([r.day for r in train]) or MODEL)
     monkeypatch.setattr(main, "send_discord", lambda url, text: sent.append((url, text)))
     on_odds = _record(monkeypatch, lambda data: [replace(simulate(1, 1.0, 1.0)[0][0], day=d) for d in days])
@@ -142,6 +146,7 @@ def test_recordは当日より前の成績で学習し_買い目をWebhookへ送
     [(url, text)] = sent
     assert url == "https://example.com/hook"
     assert "20261230 24場 1R" in text and "単勝 1: 100円" in text
+    assert (tmp_path / "data/predictions/20261230.jsonl").exists()
 
 
 def test_recordは通知用モデルを準備できなくても通知なしで記録を続ける(monkeypatch, capsys):
@@ -154,8 +159,37 @@ def test_recordは通知用モデルを準備できなくても通知なしで�
     assert "成績ファイルが 壊れています" in out
 
 
-def test_recordはWebhookが未設定なら学習せずに記録だけする(monkeypatch):
-    def unused(data):
-        raise AssertionError("学習用の成績を読んではいけない")
+def test_recordはWebhookが未設定でも予測ログを保存して送信はしない(tmp_path, monkeypatch):
+    trained, sent = [], []
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(main, "DATA", tmp_path / "data")
+    monkeypatch.setattr(main, "fit_notifier", lambda train: trained.append([r.day for r in train]) or MODEL)
+    monkeypatch.setattr(main, "send_discord", lambda url, text: sent.append((url, text)))
+    on_odds = _record(monkeypatch, lambda data: [replace(simulate(1, 1.0, 1.0)[0][0], day="261229")], webhook="")
+    assert on_odds is not None
+    on_odds("20261230", 24, 1, {"単勝": {"1": 3.0}}, "2026-12-30T15:17:00+09:00", "15:17")
+    assert trained == [["261229"]]
+    assert sent == []
+    [row] = [json.loads(line) for line in (tmp_path / "data/predictions/20261230.jsonl").read_text().splitlines()]
+    assert row["notified"] is False
+    assert row["train_end_day"] == "261229"
+    assert len(row["win_probs"]) == 6
+    assert row["picks"][0]["ticket"] == "1"
 
-    assert _record(monkeypatch, unused, webhook="") is None
+
+def test_notifierはDiscord送信が失敗しても予測ログを残してから例外を送出する():
+    logged = []
+
+    def fail_send(text):
+        raise RuntimeError("discord down")
+
+    def on_predict(day, venue, no, win, picks, scheduled_deadline, page_deadline, notified):
+        logged.append((day, venue, no, notified, len(picks)))
+
+    on_odds = notifier(MODEL, ENTRIES, fail_send, on_predict=on_predict)
+    try:
+        on_odds("20261230", 24, 1, {"単勝": {"1": 3.0}}, "2026-12-30T15:17:00+09:00", "15:17")
+        raise AssertionError("例外が送出されるはず")
+    except RuntimeError as err:
+        assert "discord down" in str(err)
+    assert logged == [("20261230", 24, 1, False, 1)]

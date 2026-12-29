@@ -1,0 +1,364 @@
+"""日次の結果取得・予測精度評価・キャッシュ保存をまとめて扱う。"""
+
+import json
+import time
+import urllib.error
+import urllib.request
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import numpy as np
+
+from zeebra.ev import load_odds, settle_picks, summarize
+from zeebra.model import log_loss
+from zeebra.notify import KINDS, fit_notifier, race_picks
+from zeebra.predictions import load_predictions
+from zeebra.races import load
+from zeebra.schedule import JST
+from zeebra.tickets import ORDERS
+
+CALIBRATION_EDGES = ((0.0, 0.4), (0.4, 0.5), (0.5, 0.6), (0.6, 0.7), (0.7, 0.8), (0.8, 1.01))
+_ORDER_INDEX = {order: i for i, order in enumerate(ORDERS)}
+
+
+def _atomic_write_text(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
+
+
+def _write_jsonl(path, rows):
+    text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+    _atomic_write_text(path, text)
+
+
+def load_jsonl(path):
+    """JSONL ファイルの各行を辞書リストとして読む。存在しない・壊れた行はスキップする。"""
+    path = Path(path)
+    if not path.exists():
+        return []
+    out = []
+    with path.open(encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    return out
+
+
+def fetch_recent(days, data_dir=Path("data"), today=None, opener=urllib.request.urlopen, sleep=time.sleep):
+    """昨日から days 日遡って、手元にない番組表(B)と成績(K)を取得する。404 と一時エラーはスキップする。"""
+    data_dir = Path(data_dir)
+    data_dir.mkdir(parents=True, exist_ok=True)
+    today = today or datetime.now(JST).date()
+    downloaded, missing, errors = [], [], []
+    for back in range(1, days + 1):
+        day = today - timedelta(days=back)
+        for kind in "KB":
+            name = f"{kind.lower()}{day:%y%m%d}.lzh"
+            path = data_dir / name
+            if path.exists() and path.stat().st_size > 0:
+                continue
+            url = f"https://www1.mbrace.or.jp/od2/{kind}/{day:%Y%m}/{name}"
+            request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            try:
+                with opener(request, timeout=60) as response:
+                    body = response.read()
+                if not body:
+                    missing.append(name)
+                    continue
+                path.write_bytes(body)
+                downloaded.append(name)
+                print(name, flush=True)
+                sleep(1)
+            except urllib.error.HTTPError as err:
+                if err.code == 404:
+                    missing.append(name)
+                    print(f"skip {name}: 404 not published", flush=True)
+                else:
+                    errors.append(f"{name}: HTTP {err.code}")
+                    print(f"error {name}: HTTP {err.code}", flush=True)
+            except Exception as err:  # noqa: BLE001 - 一時的な通信エラーでも他の日・ファイルの同期を続ける
+                msg = f"{type(err).__name__}: {' '.join(str(err).split())}"
+                errors.append(f"{name}: {msg}")
+                print(f"error {name}: {msg}", flush=True)
+    return {"downloaded": downloaded, "missing": missing, "errors": errors}
+
+
+def brier_score(probs, hit):
+    """多クラス Brier score（1着確率と one-hot 正解の二乗誤差和の平均）。"""
+    onehot = np.zeros_like(probs, dtype=float)
+    onehot[np.arange(len(hit)), hit] = 1.0
+    return float(np.mean(np.sum((probs - onehot) ** 2, axis=1)))
+
+
+def calibration_bins(probs, hit):
+    """本命の予測確率帯ごとの件数・予測確率和・的中数和を返す（複数日の正確な合算用）。"""
+    best = probs.max(axis=1)
+    correct = (probs.argmax(axis=1) == hit).astype(float)
+    bins = []
+    for lo, hi in CALIBRATION_EDGES:
+        mask = (best >= lo) & (best < hi)
+        bins.append(
+            {
+                "lo": lo,
+                "hi": hi,
+                "n": int(mask.sum()),
+                "prob_sum": float(best[mask].sum()),
+                "hit_sum": float(correct[mask].sum()),
+            }
+        )
+    return bins
+
+
+def _order_log_loss(orders, races):
+    idx = np.array([_ORDER_INDEX[r.order] for r in races])
+    p = np.clip(orders[np.arange(len(races)), idx], 1e-12, 1.0)
+    return float(-np.log(p).mean())
+
+
+def _pick_rows(day, race, picks, source):
+    rows = []
+    for pick in picks:
+        ticket = tuple(map(int, pick["ticket"].split("-")))
+        is_void = bool(race.void.intersection(ticket))
+        payout_per_100 = race.payouts.get(pick["kind"], {}).get(ticket, 0)
+        if is_void:
+            hit, back = False, int(pick["yen"])
+        elif payout_per_100:
+            hit, back = True, payout_per_100 * int(pick["yen"]) // 100
+        else:
+            hit, back = False, 0
+        rows.append(
+            {
+                "day": day,
+                "source": source,
+                "venue": race.venue,
+                "no": race.no,
+                "kind": pick["kind"],
+                "ticket": pick["ticket"],
+                "yen": int(pick["yen"]),
+                "prob": round(float(pick["prob"]), 6),
+                "odds": float(pick["odds"]),
+                "ev": round(float(pick["ev"]), 4),
+                "order": "-".join(map(str, race.order)),
+                "void": is_void,
+                "hit": hit,
+                "back": back,
+                "profit": back - int(pick["yen"]),
+            }
+        )
+    return rows
+
+
+def _empty_by_kind():
+    return {kind: {"bets": 0, "hits": 0, "cost": 0, "back": 0} for kind in KINDS}
+
+
+def _tally_by_kind(pick_rows):
+    by_kind = _empty_by_kind()
+    for row in pick_rows:
+        bucket = by_kind.setdefault(row["kind"], {"bets": 0, "hits": 0, "cost": 0, "back": 0})
+        bucket["bets"] += 1
+        bucket["hits"] += int(row["hit"])
+        bucket["cost"] += int(row["yen"])
+        bucket["back"] += int(row["back"])
+    return by_kind
+
+
+def evaluate_day(day, model, day_races, lane_prior, odds_map=None, predictions=None):
+    """1日分の ML 精度・オッズ EV 検証・保存済みライブ予測の精度と精算結果を計算する。"""
+    odds_map = odds_map or {}
+    predictions = predictions or {}
+    first = np.array([r.order[0] - 1 for r in day_races])
+    win = model.win(day_races)
+    orders = model.orders(day_races)
+    clipped_prior = np.clip(lane_prior, 1e-12, 1.0)
+
+    ev_rows, ev_picks, odds_races = [], [], 0
+    for race in day_races:
+        key = (race.day, race.venue, race.no)
+        if key not in odds_map:
+            continue
+        odds_races += 1
+        picks = race_picks(model, race, odds_map[key])
+        ev_rows.append(settle_picks(race, picks))
+        ev_picks.extend(_pick_rows(day, race, picks, "ev"))
+    ev_summary = summarize(ev_rows) if ev_rows else {"bets": 0, "hits": 0, "cost": 0, "back": 0, "roi": 0.0, "margin": 0.0}
+
+    live_probs, live_hits, live_rows, live_picks = [], [], [], []
+    for race in day_races:
+        key = (race.day, race.venue, race.no)
+        pred = predictions.get(key)
+        if not pred:
+            continue
+        probs = pred.get("win_probs")
+        if probs and len(probs) == 6:
+            live_probs.append(probs)
+            live_hits.append(race.order[0] - 1)
+        picks = pred.get("picks", [])
+        live_rows.append(settle_picks(race, picks))
+        live_picks.extend(_pick_rows(day, race, picks, "live"))
+
+    live_summary = (
+        summarize(live_rows) if live_rows else {"bets": 0, "hits": 0, "cost": 0, "back": 0, "roi": 0.0, "margin": 0.0}
+    )
+    if live_probs:
+        lp = np.clip(np.array(live_probs, dtype=float), 1e-12, 1.0)
+        lp /= lp.sum(axis=1, keepdims=True)
+        lh = np.array(live_hits, dtype=int)
+        live_win_ll = float(log_loss(lp, lh))
+        live_win_hit = float(np.mean(lp.argmax(axis=1) == lh))
+        live_brier = brier_score(lp, lh)
+    else:
+        live_win_ll = live_win_hit = live_brier = None
+
+    metric = {
+        "day": day,
+        "races": len(day_races),
+        "win_hit_rate": round(float(np.mean(win.argmax(axis=1) == first)), 6),
+        "lane1_hit_rate": round(float(np.mean(first == 0)), 6),
+        "win_log_loss": round(float(log_loss(win, first)), 6),
+        "baseline_log_loss": round(float(-np.log(clipped_prior[first]).mean()), 6),
+        "win_brier": round(brier_score(win, first), 6),
+        "order_log_loss": round(_order_log_loss(orders, day_races), 6),
+        "calibration": calibration_bins(win, first),
+        "odds_races": odds_races,
+        "ev": ev_summary,
+        "ev_by_kind": _tally_by_kind(ev_picks),
+        "live_races": len(live_rows),
+        "live_win_log_loss": round(live_win_ll, 6) if live_win_ll is not None else None,
+        "live_win_hit_rate": round(live_win_hit, 6) if live_win_hit is not None else None,
+        "live_brier": round(live_brier, 6) if live_brier is not None else None,
+        "live": live_summary,
+        "live_by_kind": _tally_by_kind(live_picks),
+    }
+    return metric, ev_picks + live_picks
+
+
+def _target_days(all_days, existing, lookback_days, min_train_days, odds_map, predictions, force):
+    if len(all_days) <= min_train_days:
+        return []
+    eligible = all_days[min_train_days:]
+    if force:
+        return eligible
+    recent = set(eligible[-lookback_days:]) if lookback_days > 0 else set()
+    odds_counts = {}
+    for d, _, _ in odds_map:
+        odds_counts[d] = odds_counts.get(d, 0) + 1
+    pred_counts = {}
+    for d, _, _ in predictions:
+        pred_counts[d] = pred_counts.get(d, 0) + 1
+
+    targets = []
+    for day in eligible:
+        prev = existing.get(day)
+        if prev is None:
+            if day in recent or odds_counts.get(day, 0) > 0 or pred_counts.get(day, 0) > 0:
+                targets.append(day)
+            continue
+        # オッズ記録やライブ予測が後から増えた日は再計算する
+        if (
+            prev.get("odds_races", 0) != odds_counts.get(day, 0)
+            or prev.get("live_races", 0) != pred_counts.get(day, 0)
+        ):
+            targets.append(day)
+    return targets
+
+
+def update_daily_metrics(
+    data_dir=Path("data"),
+    lookback_days=14,
+    min_train_days=30,
+    force=False,
+    fit_model=fit_notifier,
+    now=None,
+    races=None,
+    fetch_result=None,
+):
+    """未評価・直近・オッズ/予測更新ありの日を評価し、data/metrics/ に保存する。"""
+    data_dir = Path(data_dir)
+    metrics_dir = data_dir / "metrics"
+    metrics_dir.mkdir(parents=True, exist_ok=True)
+    daily_path = metrics_dir / "daily.jsonl"
+    picks_path = metrics_dir / "picks.jsonl"
+    status_path = metrics_dir / "status.json"
+
+    races = load(data_dir) if races is None else races
+    by_day = {}
+    for race in races:
+        by_day.setdefault(race.day, []).append(race)
+    all_days = sorted(by_day)
+
+    odds_map = load_odds(data_dir / "odds")
+    predictions = load_predictions(data_dir / "predictions")
+    existing_metrics = {row["day"]: row for row in load_jsonl(daily_path) if "day" in row}
+    existing_picks = load_jsonl(picks_path)
+
+    targets = _target_days(all_days, existing_metrics, lookback_days, min_train_days, odds_map, predictions, force)
+    updated_picks_by_day = {}
+    stamp = (now or datetime.now(JST)).isoformat(timespec="seconds")
+
+    for day in targets:
+        train = [r for d in all_days if d < day for r in by_day[d]]
+        train_days = [d for d in all_days if d < day]
+        first = np.array([r.order[0] - 1 for r in train])
+        lane_prior = np.bincount(first, minlength=6) / len(first)
+        model = fit_model(train)
+        metric, pick_rows = evaluate_day(day, model, by_day[day], lane_prior, odds_map, predictions)
+        metric.update(
+            {
+                "model_kind": "blind",
+                "train_days": len(train_days),
+                "train_races": len(train),
+                "train_start_day": train_days[0],
+                "train_end_day": train_days[-1],
+                "updated_at": stamp,
+            }
+        )
+        existing_metrics[day] = metric
+        updated_picks_by_day[day] = pick_rows
+        print(
+            f"evaluated {day}: {metric['races']}R log_loss={metric['win_log_loss']:.4f} "
+            f"(base {metric['baseline_log_loss']:.4f}) hit={metric['win_hit_rate']:.1%} "
+            f"odds={metric['odds_races']}R live={metric['live_races']}R",
+            flush=True,
+        )
+
+    ordered_metrics = [existing_metrics[d] for d in sorted(existing_metrics)]
+    kept_picks = [row for row in existing_picks if row.get("day") not in updated_picks_by_day]
+    for day in sorted(updated_picks_by_day):
+        kept_picks.extend(updated_picks_by_day[day])
+    kept_picks.sort(key=lambda r: (r["day"], r["source"], r["venue"], r["no"], r["kind"], r["ticket"]))
+
+    _write_jsonl(daily_path, ordered_metrics)
+    _write_jsonl(picks_path, kept_picks)
+
+    status = {
+        "last_sync_at": stamp,
+        "total_result_days": len(all_days),
+        "latest_result_day": all_days[-1] if all_days else None,
+        "evaluated_days": len(ordered_metrics),
+        "updated_days": targets,
+        "odds_days": len({d for d, _, _ in odds_map}),
+        "odds_races": len(odds_map),
+        "prediction_days": len({d for d, _, _ in predictions}),
+        "prediction_races": len(predictions),
+        "fetch": fetch_result,
+    }
+    _atomic_write_text(status_path, json.dumps(status, ensure_ascii=False, indent=2) + "\n")
+    return status
+
+
+def format_day(day):
+    """YYMMDD または YYYYMMDD を YYYY-MM-DD に整形する。"""
+    if len(day) == 6:
+        return date(2000 + int(day[:2]), int(day[2:4]), int(day[4:6])).isoformat()
+    if len(day) == 8:
+        return f"{day[:4]}-{day[4:6]}-{day[6:8]}"
+    return day
