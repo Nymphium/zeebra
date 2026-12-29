@@ -26,3 +26,12 @@ uv run pytest
 - 風と波はレース時の値で、締切前に見られる値とは少し違うことがある。
 - 自分の購入でオッズが下がる影響は計算に入れていない。
 - 取得したデータは BOATRACE 公式サイトの著作物なので、再配布しない（`data/` は git の管理外）。
+
+## 開発環境
+
+nix flake の devShell が Python、uv、7z を提供する（x86_64-linux のみ）。
+
+```sh
+direnv allow   # 以後、このディレクトリに入ると環境が有効になる
+nix develop    # direnv を使わない場合
+```
