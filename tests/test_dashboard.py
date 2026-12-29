@@ -451,13 +451,27 @@ def test_本日の開催場とこれからのレースと天候とレース名�
 
     assert "本日の開催場" in subheaders
     assert "本日のレース一覧" in subheaders
-    assert any("23 唐津（佐賀県） / 第2日" in m for m in markdowns)
-    assert any("第67回佐賀県選手権 唐津ぴ~ぷる杯" in m for m in markdowns)
-    assert any("☀️ 快晴  14.5℃  風 北西 3.2m/s" in m for m in markdowns)
-    assert any("24 大村（長崎県） / 第6日" in m for m in markdowns)
-    assert any("年末感謝競走" in m for m in markdowns)
-    assert any(f"{d1.strftime('%H:%M')} 〜 {d2.strftime('%H:%M')} / 1/2 R" in c for c in captions)
-    assert any("天候: 取得不可" in c for c in captions)
+    karatsu_cards = [m for m in markdowns if "23 唐津（佐賀県） / 第2日" in m]
+    omura_cards = [m for m in markdowns if "24 大村（長崎県） / 第6日" in m]
+    assert len(karatsu_cards) == 1
+    assert len(omura_cards) == 1
+
+    karatsu_card = karatsu_cards[0]
+    assert 'title="第67回佐賀県選手権 唐津ぴ~ぷる杯"' in karatsu_card
+    assert "font-weight: 700" in karatsu_card
+    assert "white-space: nowrap; overflow: hidden; text-overflow: ellipsis" in karatsu_card
+    assert "font-weight: 400" in karatsu_card
+    assert "1/2 R" in karatsu_card
+    assert f"{d1.strftime('%H:%M')}〜{d2.strftime('%H:%M')}" in karatsu_card
+    assert "☀️ 快晴  14.5℃  風 北西 3.2m/s" in karatsu_card
+    assert "🔥" in karatsu_card
+
+    omura_card = omura_cards[0]
+    assert 'title="年末感謝競走"' in omura_card
+    assert "0/1 R" in omura_card
+    assert "天候: 取得不可" in omura_card
+    assert "🔥" not in omura_card
+
     assert not at.help
     assert all("DeltaGenerator" not in text for text in markdowns + captions + [t.value for t in at.text])
 
@@ -522,10 +536,11 @@ def test_実形式の番組表テキストから開催情報とレース名を�
     assert not at.exception
 
     markdowns = [m.value for m in at.markdown]
-    captions = [c.value for c in at.caption]
     assert any("23 唐津（佐賀県）" in m for m in markdowns)
     assert any("第67回佐賀県選手権" in m for m in markdowns)
-    assert any("天候: 取得不可" in c for c in captions)
+    assert any("天候: 取得不可" in m for m in markdowns)
+    assert not at.help
+    assert all("DeltaGenerator" not in text for text in markdowns + [c.value for c in at.caption])
 
     pick_tables = [d.value for d in at.dataframe if "EV" in d.value.columns]
     assert pick_tables and pick_tables[0]["レース名"].iloc[0] == "朝1戦"
@@ -749,9 +764,13 @@ def test_当日レース一覧は終了を下に並べてフィルタと終了�
     at = AppTest.from_file(APP_PATH).run(timeout=15)
     assert not at.exception
 
-    # 全終了の開催場はミュートされたキャプション表示になる
-    assert any("22 福岡（福岡県） / 第1日（全レース終了）" in c.value for c in at.caption)
-    assert any("☀️ 快晴  12.0℃  風 北 2.0m/s" in c.value for c in at.caption)
+    # 全終了の開催場は全体の色が薄いカード表示になり、🔥バッジは出ない
+    fukuoka_cards = [m.value for m in at.markdown if "22 福岡（福岡県） / 第1日" in m.value]
+    assert len(fukuoka_cards) == 1
+    assert "opacity: 0.55" in fukuoka_cards[0]
+    assert "（終了）" in fukuoka_cards[0]
+    assert "☀️ 快晴  12.0℃  風 北 2.0m/s" in fukuoka_cards[0]
+    assert "🔥" not in fukuoka_cards[0]
     assert not at.help
     assert all(
         "DeltaGenerator" not in text
@@ -852,3 +871,152 @@ def test_レース詳細パネルは買い方と1着予測確率と未記録メ�
     prob_tables = [d.value for d in at.dataframe if "1着確率" in d.value.columns]
     assert len(prob_tables) == 2
     assert prob_tables[0]["1着確率"].iloc[0] == "55.0%"
+
+
+def test_開催場カードHTMLは太字省略タイトルとエスケープと通常フォント場名行と同一サイズ薄色の時間天気行を組み立てる():
+    from zeebra.dashboard import _venue_card_html
+
+    raw_title = '<script>alert("xss")</script> 第5回 & "多摩川" 特別杯'
+    escaped_title = "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; 第5回 &amp; &quot;多摩川&quot; 特別杯"
+
+    active_html = _venue_card_html(
+        title=raw_title,
+        venue_header="05 多摩川（東京都） / 第5日",
+        progress_text="0/12 R",
+        time_range="08:35〜14:08",
+        weather_text="☀️ 快晴  1.1℃  風 西 1.3m/s",
+        all_finished=False,
+        has_upcoming_ev=True,
+    )
+
+    # 1行目: 太字・1行省略・エスケープ済みタイトル＆title属性・EVバッジ
+    assert "<script>" not in active_html
+    assert f'title="{escaped_title}"' in active_html
+    assert f">{escaped_title}</div>" in active_html
+    assert "font-weight: 700;" in active_html
+    assert "white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" in active_html
+    assert "🔥" in active_html
+
+    # 2行目: 通常フォントの場名/開催日行と同じ行の進捗
+    assert "font-weight: 400;" in active_html
+    assert "05 多摩川（東京都） / 第5日" in active_html
+    assert "0/12 R" in active_html
+
+    # 3行目: 時間と天気が同じ薄色・同一文字サイズのコンテナに入る
+    line3_marker = (
+        'font-weight: 400; font-size: 0.8rem; color: rgba(128, 128, 128, 0.9); margin-bottom: 8px;">'
+        "<span>08:35〜14:08</span><span>☀️ 快晴  1.1℃  風 西 1.3m/s</span></div>"
+    )
+    assert line3_marker in active_html
+    assert "opacity: 0.55;" not in active_html
+
+    # 終了済みカードは全体の色を薄くし、EVバッジを出さない
+    finished_html = _venue_card_html(
+        title="終了タイトル",
+        venue_header="05 多摩川（東京都） / 第5日",
+        progress_text="12/12 R",
+        time_range="08:35〜14:08",
+        weather_text=None,
+        all_finished=True,
+        has_upcoming_ev=True,
+    )
+    assert "opacity: 0.55;" in finished_html
+    assert "12/12 R（終了）" in finished_html
+    assert "天候: 取得不可" in finished_html
+    assert "🔥" not in finished_html
+
+
+def test_開催場カードクリックで選択場に絞り込みトグルと全場表示に戻すボタンで解除できる(tmp_path, monkeypatch):
+    now = datetime.now(JST)
+    today = now.strftime("%Y%m%d")
+    d1 = now + timedelta(minutes=20)
+    d2 = now + timedelta(minutes=40)
+    d3 = now + timedelta(minutes=60)
+
+    (tmp_path / f"b{today[2:]}.lzh").write_bytes(b"placeholder")
+    preds_dir = tmp_path / "predictions"
+    preds_dir.mkdir(parents=True)
+    captured_iso = (now - timedelta(minutes=1)).isoformat(timespec="seconds")
+    pred_23 = {
+        "captured_at": captured_iso,
+        "day": today,
+        "venue": 23,
+        "no": 1,
+        "scheduled_deadline": d1.isoformat(timespec="seconds"),
+        "page_deadline": None,
+        "lead_minutes": 5,
+        "win_probs": [0.58, 0.14, 0.10, 0.08, 0.06, 0.04],
+        "picks": [{"kind": "単勝", "ticket": "1", "yen": 100, "prob": 0.58, "odds": 2.1, "ev": 1.22}],
+        "notified": True,
+    }
+    (preds_dir / f"{today}.jsonl").write_text(json.dumps(pred_23) + "\n", encoding="utf-8")
+
+    meetings = {
+        23: MeetingInfo(venue=23, title="唐津グランプリ", day_label="第2日"),
+        24: MeetingInfo(venue=24, title="大村ナイター", day_label="第6日"),
+    }
+    race_details = [
+        RaceDetail(day=today, venue=23, no=1, title="唐津1R戦", deadline=d1),
+        RaceDetail(day=today, venue=23, no=2, title="唐津2R戦", deadline=d2),
+        RaceDetail(day=today, venue=24, no=1, title="大村1R戦", deadline=d3),
+    ]
+
+    monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr("zeebra.races._extract", lambda _path: "dummy-program")
+    monkeypatch.setattr("zeebra.venue_info.parse_meetings", lambda _text, _day: (meetings, race_details))
+
+    def _assert_no_magic_dump(app):
+        assert not app.exception
+        assert not app.help
+        texts = [m.value for m in app.markdown] + [c.value for c in app.caption] + [t.value for t in app.text]
+        assert all("DeltaGenerator" not in text for text in texts)
+
+    # 初期状態: 全場横断で3レース表示
+    at = AppTest.from_file(APP_PATH).run(timeout=15)
+    _assert_no_magic_dump(at)
+    assert "selected_venue" not in at.session_state or at.session_state["selected_venue"] is None
+    assert "本日のレース一覧" in [s.value for s in at.subheader]
+    race_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
+    assert race_el.value["レース名"].to_list() == ["唐津1R戦", "唐津2R戦", "大村1R戦"]
+
+    # 唐津 (23) カードをクリック: selected_venue=23 に切り替わり、唐津のみに絞られる
+    at.button(key="venue_card_23").click().run(timeout=15)
+    _assert_no_magic_dump(at)
+    assert at.session_state["selected_venue"] == 23
+    assert "23 唐津 のレース・買い方" in [s.value for s in at.subheader]
+    assert at.button(key="venue_card_23").label == "選択中（全場へ戻す）"
+    assert at.button(key="venue_card_24").label == "かけ方を見る"
+    assert at.button(key="reset_selected_venue").label == "全場表示に戻す"
+    race_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
+    assert race_el.value["場"].to_list() == ["23 唐津", "23 唐津"]
+    assert race_el.value["レース名"].to_list() == ["唐津1R戦", "唐津2R戦"]
+    pick_tables = [d.value for d in at.dataframe if "EV" in d.value.columns]
+    assert pick_tables and pick_tables[0]["場"].to_list() == ["23 唐津"]
+
+    # 大村 (24) カードをクリック: 大村のみに絞られ、EV候補なしメッセージが出る
+    at.button(key="venue_card_24").click().run(timeout=15)
+    _assert_no_magic_dump(at)
+    assert at.session_state["selected_venue"] == 24
+    assert "24 大村 のレース・買い方" in [s.value for s in at.subheader]
+    race_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
+    assert race_el.value["場"].to_list() == ["24 大村"]
+    assert race_el.value["レース名"].to_list() == ["大村1R戦"]
+    assert any("この開催場で通知ルール" in c.value for c in at.caption)
+
+    # 同じ大村 (24) カードをもう一度押すと選択解除されて全場表示に戻る
+    at.button(key="venue_card_24").click().run(timeout=15)
+    _assert_no_magic_dump(at)
+    assert at.session_state["selected_venue"] is None
+    assert "本日のレース一覧" in [s.value for s in at.subheader]
+    race_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
+    assert race_el.value["レース名"].to_list() == ["唐津1R戦", "唐津2R戦", "大村1R戦"]
+
+    # 再び唐津 (23) を選択し、「全場表示に戻す」ボタンで全場表示に戻る
+    at.button(key="venue_card_23").click().run(timeout=15)
+    assert at.session_state["selected_venue"] == 23
+    at.button(key="reset_selected_venue").click().run(timeout=15)
+    _assert_no_magic_dump(at)
+    assert at.session_state["selected_venue"] is None
+    assert "本日のレース一覧" in [s.value for s in at.subheader]
+    race_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
+    assert race_el.value["レース名"].to_list() == ["唐津1R戦", "唐津2R戦", "大村1R戦"]

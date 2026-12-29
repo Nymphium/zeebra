@@ -4,6 +4,7 @@
 全期間の .lzh は読み込まず、data/metrics/ の日次キャッシュと当日の番組表・JSONL だけを読む。
 """
 
+import html
 import json
 import os
 import subprocess
@@ -441,6 +442,103 @@ def _render_race_detail(race, weather_by_venue):
             )
 
 
+def _toggle_selected_venue(venue):
+    if st.session_state.get("selected_venue") == venue:
+        st.session_state["selected_venue"] = None
+    else:
+        st.session_state["selected_venue"] = venue
+
+
+def _clear_selected_venue():
+    st.session_state["selected_venue"] = None
+
+
+def _venue_card_html(
+    *,
+    title,
+    venue_header,
+    progress_text,
+    time_range,
+    weather_text,
+    all_finished=False,
+    has_upcoming_ev=False,
+):
+    safe_title = html.escape(title, quote=True)
+    safe_header = html.escape(venue_header, quote=True)
+    safe_progress = html.escape(progress_text, quote=True)
+    safe_time = html.escape(time_range, quote=True) if time_range else ""
+    safe_weather = html.escape(weather_text, quote=True) if weather_text else "天候: 取得不可"
+
+    wrapper_style = "opacity: 0.55; line-height: 1.45;" if all_finished else "line-height: 1.45;"
+    badge_html = (
+        '<span title="未終了のEV候補あり" style="flex-shrink: 0; font-size: 0.85rem; opacity: 0.9;">🔥</span>'
+        if has_upcoming_ev and not all_finished
+        else ""
+    )
+
+    line1 = (
+        '<div style="display: flex; align-items: center; gap: 6px; margin-bottom: 4px;">'
+        f'<div title="{safe_title}" style="font-weight: 700; font-size: 0.98rem; '
+        'white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0;">'
+        f"{safe_title}</div>"
+        f"{badge_html}"
+        "</div>"
+    )
+
+    finished_suffix = "（終了）" if all_finished else ""
+    line2 = (
+        '<div style="display: flex; justify-content: space-between; align-items: baseline; '
+        'gap: 8px; margin-bottom: 4px; font-weight: 400; font-size: 0.88rem;">'
+        '<span style="font-weight: 400; min-width: 0; overflow: hidden; text-overflow: ellipsis; '
+        f'white-space: nowrap;">{safe_header}</span>'
+        '<span style="font-weight: 400; font-size: 0.82rem; color: rgba(128, 128, 128, 0.9); '
+        f'white-space: nowrap; flex-shrink: 0;">{safe_progress}{finished_suffix}</span>'
+        "</div>"
+    )
+
+    line3_parts = []
+    if safe_time:
+        line3_parts.append(f"<span>{safe_time}</span>")
+    line3_parts.append(f"<span>{safe_weather}</span>")
+    line3 = (
+        '<div style="display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 10px; row-gap: 2px; '
+        'font-weight: 400; font-size: 0.8rem; color: rgba(128, 128, 128, 0.9); margin-bottom: 8px;">'
+        + "".join(line3_parts)
+        + "</div>"
+    )
+
+    return f'<div style="{wrapper_style}">{line1}{line2}{line3}</div>'
+
+
+def _build_pick_entries(rows):
+    pick_entries = []
+    for row in rows:
+        for p in row["picks"]:
+            ev_val = float(p["ev"])
+            pick_entries.append(
+                (
+                    (row["finished"], row["deadline"] or _MAX_DT, -ev_val, row["venue"], row["no"]),
+                    {
+                        "締切": row["deadline_str"],
+                        "場": venue_label(row["venue"]),
+                        "R": row["no"],
+                        "レース名": row["race_title"] or "-",
+                        "券種": p["kind"],
+                        "組": p["ticket"],
+                        "金額": f"{int(p.get('yen', 100)):,}円",
+                        "確率": f"{float(p['prob']):.1%}",
+                        "オッズ": f"{float(p['odds']):.2f}",
+                        "EV": round(ev_val, 2),
+                        "状態": row["status_label"],
+                        "通知": "済" if row["notified"] else "-",
+                    },
+                    {"finished": row["finished"], "hot_level": "super" if ev_val >= 1.20 else "hot"},
+                )
+            )
+    pick_entries.sort(key=lambda item: item[0])
+    return pick_entries
+
+
 def _render_today(data_dir, status):
     now = datetime.now(JST)
     today = now.strftime("%Y%m%d")
@@ -493,6 +591,12 @@ def _render_today(data_dir, status):
         )
 
     active_venues_set = set(meetings) | {r.venue for r in ordered_races}
+    all_today_venues = active_venues_set | {r["venue"] for r in today_rows}
+    selected_venue = st.session_state.get("selected_venue")
+    if selected_venue is not None and selected_venue not in all_today_venues:
+        st.session_state["selected_venue"] = None
+        selected_venue = None
+
     weather_by_venue = _load_venue_weather(tuple(sorted(active_venues_set))) if active_venues_set else {}
     if active_venues_set:
         races_by_venue = {}
@@ -523,72 +627,80 @@ def _render_today(data_dir, status):
                 v_races = races_by_venue.get(venue, [])
                 v_rows = rows_by_venue.get(venue, [])
                 v_all_finished = bool(v_rows) and all(r["finished"] for r in v_rows)
+                v_has_upcoming_ev = any(not r["finished"] and bool(r["picks"]) for r in v_rows)
                 v_recorded = sum(1 for r in v_races if (today_short, venue, r.no) in odds_today)
 
                 header = f"{venue_label(venue)}（{prefecture}）" if prefecture else venue_label(venue)
                 if day_label:
                     header = f"{header} / {day_label}"
+                card_title = meeting_title or header
+                progress_text = f"{v_recorded}/{len(v_races)} R"
+                if v_races:
+                    time_range = f"{v_races[0].deadline.strftime('%H:%M')}〜{v_races[-1].deadline.strftime('%H:%M')}"
+                else:
+                    time_range = ""
+                weather_text = _format_weather(weather_by_venue.get(venue))
+                is_selected = selected_venue == venue
+
+                if is_selected:
+                    btn_label = "選択中（全場へ戻す）"
+                    btn_type = "primary"
+                else:
+                    btn_label = "かけ方を見る"
+                    btn_type = "secondary"
 
                 with col, st.container(border=True):
-                    if v_all_finished:
-                        st.caption(f"{header}（全レース終了）")
-                        if meeting_title:
-                            st.caption(meeting_title)
-                    else:
-                        st.markdown(f"**{header}**")
-                        if meeting_title:
-                            st.markdown(meeting_title)
-                    if v_races:
-                        first_t = v_races[0].deadline.strftime("%H:%M")
-                        last_t = v_races[-1].deadline.strftime("%H:%M")
-                        st.caption(f"{first_t} 〜 {last_t} / {v_recorded}/{len(v_races)} R")
-                    else:
-                        st.caption(f"{v_recorded}/0 R")
-                    weather_text = _format_weather(weather_by_venue.get(venue))
-                    if weather_text:
-                        if v_all_finished:
-                            st.caption(weather_text)
-                        else:
-                            st.markdown(weather_text)
-                    else:
-                        st.caption("天候: 取得不可")
+                    st.markdown(
+                        _venue_card_html(
+                            title=card_title,
+                            venue_header=header,
+                            progress_text=progress_text,
+                            time_range=time_range,
+                            weather_text=weather_text,
+                            all_finished=v_all_finished,
+                            has_upcoming_ev=v_has_upcoming_ev,
+                        ),
+                        unsafe_allow_html=True,
+                    )
+                    st.button(
+                        btn_label,
+                        key=f"venue_card_{venue}",
+                        type=btn_type,
+                        on_click=_toggle_selected_venue,
+                        args=(venue,),
+                        width="stretch",
+                    )
 
-    pick_entries = []
-    for row in today_rows:
-        for p in row["picks"]:
-            ev_val = float(p["ev"])
-            pick_entries.append(
-                (
-                    (row["finished"], row["deadline"] or _MAX_DT, -ev_val, row["venue"], row["no"]),
-                    {
-                        "締切": row["deadline_str"],
-                        "場": venue_label(row["venue"]),
-                        "R": row["no"],
-                        "レース名": row["race_title"] or "-",
-                        "券種": p["kind"],
-                        "組": p["ticket"],
-                        "金額": f"{int(p.get('yen', 100)):,}円",
-                        "確率": f"{float(p['prob']):.1%}",
-                        "オッズ": f"{float(p['odds']):.2f}",
-                        "EV": round(ev_val, 2),
-                        "状態": row["status_label"],
-                        "通知": "済" if row["notified"] else "-",
-                    },
-                    {"finished": row["finished"], "hot_level": "super" if ev_val >= 1.20 else "hot"},
-                )
-            )
-    pick_entries.sort(key=lambda item: item[0])
+    if selected_venue is not None:
+        scoped_rows = [r for r in today_rows if r["venue"] == selected_venue]
+        h_col, b_col = st.columns([4, 1])
+        with h_col:
+            st.subheader(f"{venue_label(selected_venue)} のレース・買い方")
+        with b_col:
+            st.button("全場表示に戻す", key="reset_selected_venue", on_click=_clear_selected_venue, width="stretch")
 
-    if pick_entries:
-        st.subheader("EV候補一覧")
-        pick_display_df = pd.DataFrame([item[1] for item in pick_entries])
-        pick_meta_df = pd.DataFrame([item[2] for item in pick_entries])
-        st.dataframe(_style_today_races(pick_display_df, pick_meta_df), hide_index=True, width="stretch")
-    elif preds_today:
-        st.caption("通知ルール（確率10%以上・EV>1.05）を満たすEV候補はまだ出ていません。")
+        scoped_picks = _build_pick_entries(scoped_rows)
+        if scoped_picks:
+            st.markdown("**EV候補（買い方）**")
+            pick_display_df = pd.DataFrame([item[1] for item in scoped_picks])
+            pick_meta_df = pd.DataFrame([item[2] for item in scoped_picks])
+            st.dataframe(_style_today_races(pick_display_df, pick_meta_df), hide_index=True, width="stretch")
+        else:
+            st.caption("この開催場で通知ルール（確率10%以上・EV>1.05）を満たすEV候補はまだ出ていません。")
+    else:
+        scoped_rows = today_rows
+        pick_entries = _build_pick_entries(today_rows)
+        if pick_entries:
+            st.subheader("EV候補一覧")
+            pick_display_df = pd.DataFrame([item[1] for item in pick_entries])
+            pick_meta_df = pd.DataFrame([item[2] for item in pick_entries])
+            st.dataframe(_style_today_races(pick_display_df, pick_meta_df), hide_index=True, width="stretch")
+        elif preds_today:
+            st.caption("通知ルール（確率10%以上・EV>1.05）を満たすEV候補はまだ出ていません。")
 
-    st.subheader("本日のレース一覧")
-    if not today_rows:
+        st.subheader("本日のレース一覧")
+
+    if not scoped_rows:
         st.caption("本日の番組表・予測データはまだありません。")
         return
 
@@ -597,7 +709,7 @@ def _render_today(data_dir, status):
     hide_finished = f2.checkbox("終了済みを隠す", value=False)
 
     filtered_rows = [
-        r for r in today_rows if (not only_hot or bool(r["hot_level"])) and (not hide_finished or not r["finished"])
+        r for r in scoped_rows if (not only_hot or bool(r["hot_level"])) and (not hide_finished or not r["finished"])
     ]
     if not filtered_rows:
         st.caption("条件に一致するレースはありません。")
@@ -618,13 +730,14 @@ def _render_today(data_dir, status):
     )
     meta_df = pd.DataFrame([{"finished": r["finished"], "hot_level": r["hot_level"]} for r in filtered_rows])
     styled = _style_today_races(display_df, meta_df)
+    table_key = f"today_races_table_{selected_venue}" if selected_venue is not None else "today_races_table_all"
     event = st.dataframe(
         styled,
         hide_index=True,
         width="stretch",
         on_select="rerun",
         selection_mode="single-row",
-        key="today_races_table",
+        key=table_key,
         height=min(560, 38 * len(display_df) + 42),
     )
 
