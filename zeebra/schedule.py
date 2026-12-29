@@ -58,6 +58,29 @@ def _retake_at(day, page_deadline, scheduled_deadline, captured_at, lead_minutes
     return target if early else None
 
 
+def _row_retake_at(row, lead_minutes):
+    """保存した行が早すぎるなら取り直す時刻、早すぎなければ None。"""
+    scheduled = row.get("scheduled_deadline")
+    return _retake_at(
+        row["day"],
+        row.get("page_deadline"),
+        datetime.fromisoformat(scheduled) if scheduled else None,
+        datetime.fromisoformat(row["captured_at"]),
+        lead_minutes,
+    )
+
+
+def notifiable(row, lead_minutes=5):
+    """保存した行が通知の対象かどうか。早すぎて取り直す行と、ページの締切を過ぎてから取れた行は対象にしない。
+
+    record が通知する行と ev が集計する行が食い違わないよう、どちらもこの関数で決める。
+    """
+    closes = _page_time(row["day"], row.get("page_deadline"))
+    # ページの締切予定を読めなかった行は、番組表の締切前に取れているので締切前として扱う
+    before_close = closes is None or datetime.fromisoformat(row["captured_at"]) < closes
+    return before_close and _row_retake_at(row, lead_minutes) is None
+
+
 def _recorded(out_dir, day, lead_minutes):
     """その日の JSONL から (取り直しの要らない (場, レース) の集合, 早すぎる行しかないレース → 取り直す時刻) を返す。"""
     path = Path(out_dir) / f"{day}.jsonl"
@@ -71,14 +94,7 @@ def _recorded(out_dir, day, lead_minutes):
             try:
                 row = json.loads(line)
                 key = (int(row["venue"]), int(row["no"]))
-                scheduled = row.get("scheduled_deadline")
-                retake = _retake_at(
-                    day,
-                    row.get("page_deadline"),
-                    datetime.fromisoformat(scheduled) if scheduled else None,
-                    datetime.fromisoformat(row["captured_at"]),
-                    lead_minutes,
-                )
+                retake = _row_retake_at(row, lead_minutes)
             except (json.JSONDecodeError, KeyError, TypeError, ValueError):
                 continue
             if retake is None:
@@ -119,8 +135,8 @@ def run_schedule(
     """締切 lead_minutes 分前に各レースのオッズを記録する。既記録・締切済みはスキップする。
 
     ページの締切予定が番組表より遅くて早すぎた記録は、ページの締切の lead_minutes 分前に取り直す。
-    on_odds(day, venue, no, odds, scheduled_deadline, page_deadline) は、
-    早すぎず、ページの締切も過ぎていない記録を保存できたときにだけ呼ぶ。
+    on_odds(day, venue, no, odds, scheduled_deadline, page_deadline) は、通知の対象になる行（notifiable）を保存できたときにだけ呼ぶ。
+    on_odds が例外を出しても、理由を1行出力して記録を続ける。
     """
     lead = timedelta(minutes=lead_minutes)
     recorded = {day: _recorded(out_dir, day, lead_minutes) for day in {race.day for race in races}}
@@ -146,22 +162,21 @@ def run_schedule(
         label = f"{race.day} v{race.venue:02d} {race.no}R"
         try:
             row = fetch(race.day, race.venue, race.no, out_dir=out_dir, scheduled_deadline=race.deadline.isoformat())
-            page_deadline = row.get("page_deadline")
+            # 再起動後の判断と食い違わないよう、取り直しも通知も保存した行の時刻で決める
+            page_deadline, retake = row.get("page_deadline"), _row_retake_at(row, lead_minutes)
         except Exception as err:  # noqa: BLE001 - IncompleteRead や BadStatusLine でも後続レースを止めない
             print(f"error {label}: {err}", flush=True)
             # 発売前でオッズを読めなかったときも、ページの締切予定が分かれば取り直せる
             row, page_deadline = None, getattr(err, "page_deadline", None)
+            retake = _retake_at(race.day, page_deadline, race.deadline, now(), lead_minutes)
         last_fetch = now()
-        retake = _retake_at(race.day, page_deadline, race.deadline, last_fetch, lead_minutes)
         if retake is not None:
             heapq.heappush(queue, (retake, order, race, retake + lead))
             print(f"too early {label}: page deadline {page_deadline}, retake at {retake:%H:%M}", flush=True)
         elif row is not None:
             print(f"recorded {label}", flush=True)
-            closes = _page_time(race.day, page_deadline)
-            # ページの締切予定を読めなかった記録は、番組表の締切前に取れているので締切前として扱う
-            if on_odds is not None and (closes is None or last_fetch < closes):
+            if on_odds is not None and notifiable(row, lead_minutes):
                 try:
                     on_odds(race.day, race.venue, race.no, row["odds"], row.get("scheduled_deadline"), page_deadline)
                 except Exception as err:  # noqa: BLE001 - 通知の失敗で記録を止めない
-                    print(f"notify error {label}: {err}", flush=True)
+                    print(f"notify error {label}: {type(err).__name__}: {' '.join(str(err).split())}", flush=True)

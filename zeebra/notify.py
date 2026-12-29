@@ -65,21 +65,18 @@ def notifier(model, entries, send):
     """締切前オッズを受け取り、通知ルールの買い目があれば send(本文) へ渡す関数を返す。
 
     entries は番組表の (場, レース) → 艇番 → (成績, 年齢, 今節成績)。6艇そろわないレースは通知しない。
+    送信の失敗などの例外は呼び出し側（run_schedule）へ伝える。
     """
 
     def on_odds(day, venue, no, odds, scheduled_deadline, page_deadline):
-        try:
-            info = entries.get((venue, no), {})
-            if len(info) != 6:
-                return
-            racers, ages, series = zip(*(info[b] for b in range(1, 7)))
-            race = Race(day[2:], venue, no, racers, (None,) * 6, 0, 0, (), frozenset(), {}, ages, series)
-            picks = race_picks(model, race, odds)
-            if picks:
-                send(format_message(day, venue, no, picks, scheduled_deadline, page_deadline))
-        except Exception as err:  # noqa: BLE001 - 通知の失敗でオッズの記録を止めない
-            reason = f"{type(err).__name__}: {' '.join(str(err).split())}"
-            print(f"notify error {day} v{venue:02d} {no}R: {reason}", flush=True)
+        info = entries.get((venue, no), {})
+        if len(info) != 6:
+            return
+        racers, ages, series = zip(*(info[b] for b in range(1, 7)))
+        race = Race(day[2:], venue, no, racers, (None,) * 6, 0, 0, (), frozenset(), {}, ages, series)
+        picks = race_picks(model, race, odds)
+        if picks:
+            send(format_message(day, venue, no, picks, scheduled_deadline, page_deadline))
 
     return on_odds
 

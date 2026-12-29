@@ -3,6 +3,7 @@
 import json
 from datetime import datetime, timedelta, timezone
 
+from zeebra.ev import load_odds
 from zeebra.odds import save_snapshot
 from zeebra.schedule import ScheduledRace, parse_schedule, recorded_keys, run_schedule
 
@@ -217,18 +218,69 @@ def test_ページの締切を過ぎてから取れた記録は保存するが�
     assert recorded_keys(tmp_path, "20261229") == {(24, 1), (24, 2)}
 
 
-def test_通知が失敗してもそのレースは記録済みで後続レースを続ける(tmp_path):
+def test_通知が失敗してもそのレースは記録済みで後続レースを続け_理由を1行で出力する(tmp_path, capsys):
     recorder = Recorder(tmp_path, at(15, 10), {(24, 1): "15:17", (24, 2): "15:45"})
-    notified = []
 
     def failing_on_odds(day, venue, no, odds, scheduled_deadline, page_deadline):
-        notified.append((venue, no))
-        raise RuntimeError("webhook down")
+        raise OSError("接続\nできません")
 
     recorder.run(parse_schedule(PROGRAM, "20261229"), on_odds=failing_on_odds)
     assert recorder.fetched == [(24, 1, "15:12"), (24, 2, "15:40")]
-    assert notified == [(24, 1), (24, 2)]
     assert recorded_keys(tmp_path, "20261229") == {(24, 1), (24, 2)}
+    assert capsys.readouterr().out.splitlines() == [
+        "recorded 20261229 v24 1R",
+        "notify error 20261229 v24 1R: OSError: 接続 できません",
+        "recorded 20261229 v24 2R",
+        "notify error 20261229 v24 2R: OSError: 接続 できません",
+    ]
+
+
+def test_通知したレースは_保存から戻るまでに時刻が進んでも記録済みになる(tmp_path):
+    # 1R はページの締切が 15:19（5分前は 15:14）。15:12:00 に保存した行は「2分以上早い」のちょうど境目
+    recorder = Recorder(tmp_path, at(15, 10), {(24, 1): "15:19", (24, 2): "15:45"})
+
+    def slow_fetch(day, venue, no, out_dir, scheduled_deadline=None):
+        row = recorder.fetch(day, venue, no, out_dir, scheduled_deadline)
+        recorder.sleep(1)  # 行を保存してから戻るまでに1秒進む
+        return row
+
+    run_schedule(
+        parse_schedule(PROGRAM, "20261229"),
+        out_dir=tmp_path,
+        now=recorder.now,
+        sleep=recorder.sleep,
+        fetch=slow_fetch,
+        on_odds=recorder.on_odds,
+    )
+    # 再起動後は保存した行の時刻で判断するので、通知したのに記録済みでないレースがあると、取り直してもう一度通知してしまう
+    assert sorted(n[1:3] for n in recorder.notified) == [(24, 1), (24, 2)]
+    assert recorded_keys(tmp_path, "20261229") == {(24, 1), (24, 2)}
+
+
+def test_evが読むのは通知の対象になった行だけ(tmp_path):
+    # 2場1R は 10:25 に取れて通知される。24場1R はページの締切 16:28 が番組表より遅く、15:12 の行は早すぎ、取り直しは失敗する。
+    # 24場2R はページの締切 15:39 を過ぎた 15:40 に取れる
+    recorder = Recorder(tmp_path, at(10, 20), {(2, 1): "10:30", (24, 1): "16:28", (24, 2): "15:39"})
+
+    def fetch(day, venue, no, out_dir, scheduled_deadline=None):
+        try:
+            return recorder.fetch(day, venue, no, out_dir, scheduled_deadline)
+        finally:
+            if (venue, no) == (24, 1):
+                recorder.page_deadlines[(24, 1)] = OSError("timed out")
+
+    run_schedule(
+        parse_schedule(PROGRAM, "20261229"),
+        out_dir=tmp_path,
+        now=recorder.now,
+        sleep=recorder.sleep,
+        fetch=fetch,
+        on_odds=recorder.on_odds,
+    )
+    assert recorder.fetched == [(2, 1, "10:25"), (24, 1, "15:12"), (24, 2, "15:40"), (24, 1, "16:23")]
+    assert [(row["venue"], row["no"]) for row in recorder.rows()] == [(2, 1), (24, 1), (24, 2)]
+    assert [n[1:3] for n in recorder.notified] == [(2, 1)]
+    assert set(load_odds(tmp_path)) == {("261229", 2, 1)}
 
 
 def test_発売前でオッズを読めなかったレースもページの締切が遅ければその前に取り直す(tmp_path):

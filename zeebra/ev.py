@@ -6,10 +6,15 @@ from pathlib import Path
 import numpy as np
 
 from zeebra.notify import fit_notifier, race_picks
+from zeebra.schedule import notifiable
 
 
 def load_odds(directory):
-    """directory 配下の *.jsonl から (day(YYMMDD), venue, no) → odds 辞書を読む。同一レースは後勝ち。"""
+    """directory 配下の *.jsonl から (day(YYMMDD), venue, no) → odds 辞書を読む。
+
+    record が通知の対象にしなかった行（notifiable でない行）は読まない。同一レースは後勝ち。
+    shortcut: record を既定の5分前以外で動かした日は、早すぎる行の線引きが record とずれる。行に何分前かを残せば直せる。
+    """
     out = {}
     directory = Path(directory)
     if not directory.exists():
@@ -21,6 +26,8 @@ def load_odds(directory):
                     continue
                 try:
                     row = json.loads(line)
+                    if not notifiable(row):
+                        continue
                     day = row["day"][2:] if len(row["day"]) == 8 else row["day"]
                     out[(day, int(row["venue"]), int(row["no"]))] = row["odds"]
                 except (json.JSONDecodeError, KeyError, TypeError, ValueError):

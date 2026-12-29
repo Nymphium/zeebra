@@ -108,16 +108,6 @@ def test_買い目がないレースと番組表にないレースは送らな�
     assert sent == []
 
 
-def test_送信に失敗しても例外を外へ出さず理由を1行出力する(capsys):
-    def fail(text):
-        raise OSError("接続できません")
-
-    notifier(MODEL, ENTRIES, fail)("20261230", 24, 1, {"単勝": {"1": 3.0}}, None, None)
-    out = capsys.readouterr().out
-    assert out.count("\n") == 1
-    assert "接続できません" in out
-
-
 def test_通知の買い目は学習データの展示タイムと風と波に左右されない():
     races, _ = simulate(300, 1.0, 1.0)
     other = [replace(r, exhibition=r.exhibition[::-1], wind=9, wave=9) for r in races]

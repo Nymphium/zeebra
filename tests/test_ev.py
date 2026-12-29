@@ -16,29 +16,38 @@ def _race(day="261229", venue=24, no=1, order=(1, 2, 3), payouts=None, void=froz
     return Race(day, venue, no, racers, (6.8,) * 6, 2, 2, order, void, payouts or {})
 
 
-def test_日付ごとのJSONLから締切前オッズを読み込む(tmp_path):
-    row = {
-        "captured_at": "2026-12-29T15:12:00+09:00",
+def _row(no, captured, odds, page_deadline="15:17"):
+    """24場の1行。番組表の締切は 15:17。"""
+    return {
+        "captured_at": f"2026-12-29T{captured}:00+09:00",
         "day": "20261229",
         "venue": 24,
-        "no": 1,
-        "odds": {"単勝": {"1": 2.5}, "2連単": {"1-2": 5.0}},
+        "no": no,
+        "odds": odds,
+        "scheduled_deadline": "2026-12-29T15:17:00+09:00",
+        "page_deadline": page_deadline,
     }
-    (tmp_path / "20261229.jsonl").write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
-    loaded = load_odds(tmp_path)
-    assert loaded[("261229", 24, 1)]["単勝"] == {"1": 2.5}
 
 
-def test_同じレースに複数記録がある場合は最新のオッズを使う(tmp_path):
+def _write(directory, rows):
+    text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+    (directory / "20261229.jsonl").write_text(text, encoding="utf-8")
+
+
+def test_日付ごとのJSONLから締切前オッズを読み込む(tmp_path):
+    _write(tmp_path, [_row(1, "15:12", {"単勝": {"1": 2.5}, "2連単": {"1-2": 5.0}})])
+    assert load_odds(tmp_path) == {("261229", 24, 1): {"単勝": {"1": 2.5}, "2連単": {"1-2": 5.0}}}
+
+
+def test_通知の対象にならない行は読み込まない(tmp_path):
     rows = [
-        {"day": "20261229", "venue": 24, "no": 1, "odds": {"単勝": {"1": 2.0}}},
-        {"day": "20261229", "venue": 24, "no": 1, "odds": {"単勝": {"1": 2.8}}},
+        _row(1, "15:12", {"単勝": {"1": 2.0}}, page_deadline="16:28"),  # 早すぎた行
+        _row(1, "16:23", {"単勝": {"1": 2.8}}, page_deadline="16:28"),  # 取り直した行
+        _row(2, "15:12", {"単勝": {"1": 2.0}}, page_deadline="16:28"),  # 早すぎた行だけで、取り直せなかった
+        _row(3, "15:12", {"単勝": {"1": 2.0}}, page_deadline="15:10"),  # ページの締切を過ぎてから取れた行
     ]
-    (tmp_path / "20261229.jsonl").write_text(
-        "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8"
-    )
-    loaded = load_odds(tmp_path)
-    assert loaded[("261229", 24, 1)]["単勝"] == {"1": 2.8}
+    _write(tmp_path, rows)
+    assert load_odds(tmp_path) == {("261229", 24, 1): {"単勝": {"1": 2.8}}}
 
 
 def test_買い目ごとに精算し_返還だけの買い目は的中に数えない():
