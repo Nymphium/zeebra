@@ -1020,3 +1020,40 @@ def test_開催場カードクリックで選択場に絞り込みトグルと�
     assert "本日のレース一覧" in [s.value for s in at.subheader]
     race_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
     assert race_el.value["レース名"].to_list() == ["唐津1R戦", "唐津2R戦", "大村1R戦"]
+
+
+def test_ML精度推移タブに読み方講座expanderが描画されmagicダンプが出ない(tmp_path, monkeypatch):
+    metrics_dir = tmp_path / "metrics"
+    _write_jsonl(metrics_dir / "daily.jsonl", [_sample_daily_row(full=_sample_full_metrics())])
+    monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
+
+    at = AppTest.from_file(APP_PATH).run(timeout=15)
+    assert not at.exception
+    assert not at.help
+    all_texts = [m.value for m in at.markdown] + [c.value for c in at.caption] + [t.value for t in at.text]
+    assert all("DeltaGenerator" not in text for text in all_texts)
+
+    acc_tab = next(t for t in at.tabs if t.label == "ML精度推移")
+    guides = [e for e in acc_tab.expander if e.label == "サルでもわかる読み方講座（専門用語なし）"]
+    assert len(guides) == 1
+    guide = guides[0]
+    assert not guide.proto.expanded
+
+    body = "\n".join(m.value for m in guide.markdown)
+    for keyword in (
+        "vs 艇番平均",
+        "1着 log-loss",
+        "1着的中率",
+        "Brier score",
+        "3連単 log-loss",
+        "キャリブレーション",
+        "blind",
+        "full",
+        "よくある勘違い",
+    ):
+        assert keyword in body
+
+    # 他のタブには描画されていないこと
+    for tab in at.tabs:
+        if tab.label != "ML精度推移":
+            assert not any(e.label == "サルでもわかる読み方講座（専門用語なし）" for e in tab.expander)
