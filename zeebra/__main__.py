@@ -1,4 +1,4 @@
-"""python -m zeebra fetch 日数 / python -m zeebra backtest"""
+"""python -m zeebra fetch 日数 / python -m zeebra backtest / python -m zeebra odds YYYYMMDD 場番号 レース番号"""
 
 import sys
 import time
@@ -10,6 +10,7 @@ import numpy as np
 
 from zeebra import bets
 from zeebra.model import fit, log_loss
+from zeebra.odds import fetch_odds
 from zeebra.races import load
 from zeebra.tickets import TICKETS, ticket_probs
 
@@ -116,5 +117,7 @@ if __name__ == "__main__":
             fetch(int(days))
         case ["backtest"]:
             backtest()
+        case ["odds", day, venue, no]:
+            print(fetch_odds(day, int(venue), int(no)))
         case _:
             sys.exit(__doc__)
