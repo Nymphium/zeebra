@@ -926,44 +926,100 @@ def test_開催場カードHTMLは太字省略タイトルとエスケープと�
     assert "🔥" not in finished_html
 
 
-def test_開催場カードクリックで選択場に絞り込みトグルと全場表示に戻すボタンで解除できる(tmp_path, monkeypatch):
+def test_開催場カードのボタン押下でモーダルにどこに何枚を表示し下の全場タイムラインは維持する(tmp_path, monkeypatch):
     now = datetime.now(JST)
     today = now.strftime("%Y%m%d")
+    d_past = now - timedelta(minutes=30)
     d1 = now + timedelta(minutes=20)
     d2 = now + timedelta(minutes=40)
     d3 = now + timedelta(minutes=60)
+    d4 = now + timedelta(minutes=80)
 
     (tmp_path / f"b{today[2:]}.lzh").write_bytes(b"placeholder")
     preds_dir = tmp_path / "predictions"
     preds_dir.mkdir(parents=True)
     captured_iso = (now - timedelta(minutes=1)).isoformat(timespec="seconds")
-    pred_23 = {
-        "captured_at": captured_iso,
-        "day": today,
-        "venue": 23,
-        "no": 1,
-        "scheduled_deadline": d1.isoformat(timespec="seconds"),
-        "page_deadline": None,
-        "lead_minutes": 5,
-        "win_probs": [0.58, 0.14, 0.10, 0.08, 0.06, 0.04],
-        "picks": [{"kind": "単勝", "ticket": "1", "yen": 100, "prob": 0.58, "odds": 2.1, "ev": 1.22}],
-        "notified": True,
-    }
-    (preds_dir / f"{today}.jsonl").write_text(json.dumps(pred_23) + "\n", encoding="utf-8")
+
+    # 23 唐津: 1R は終了済、2R は未終了・買い目2点（EV順確認・2枚含む）、3R は未記録
+    # 24 大村: 1R は記録済・候補なし（見送り）
+    # 22 福岡: 1R は未記録のみ（タイトルなし・天候なし）
+    preds = [
+        {
+            "captured_at": (d_past - timedelta(minutes=5)).isoformat(timespec="seconds"),
+            "day": today,
+            "venue": 23,
+            "no": 1,
+            "scheduled_deadline": d_past.isoformat(timespec="seconds"),
+            "page_deadline": None,
+            "lead_minutes": 5,
+            "win_probs": [0.50, 0.20, 0.10, 0.08, 0.07, 0.05],
+            "picks": [{"kind": "単勝", "ticket": "1", "yen": 100, "prob": 0.50, "odds": 2.4, "ev": 1.20}],
+            "notified": True,
+        },
+        {
+            "captured_at": captured_iso,
+            "day": today,
+            "venue": 23,
+            "no": 2,
+            "scheduled_deadline": d1.isoformat(timespec="seconds"),
+            "page_deadline": None,
+            "lead_minutes": 5,
+            "win_probs": [0.58, 0.14, 0.10, 0.08, 0.06, 0.04],
+            "picks": [
+                {"kind": "2連単", "ticket": "1-2", "yen": 200, "prob": 0.22, "odds": 5.2, "ev": 1.14},
+                {"kind": "単勝", "ticket": "1", "yen": 100, "prob": 0.58, "odds": 2.1, "ev": 1.22},
+            ],
+            "notified": True,
+        },
+        {
+            "captured_at": captured_iso,
+            "day": today,
+            "venue": 24,
+            "no": 1,
+            "scheduled_deadline": d3.isoformat(timespec="seconds"),
+            "page_deadline": None,
+            "lead_minutes": 5,
+            "win_probs": [0.45, 0.20, 0.15, 0.10, 0.06, 0.04],
+            "picks": [],
+            "notified": False,
+        },
+    ]
+    (preds_dir / f"{today}.jsonl").write_text("\n".join(json.dumps(p) for p in preds) + "\n", encoding="utf-8")
 
     meetings = {
-        23: MeetingInfo(venue=23, title="唐津グランプリ", day_label="第2日"),
+        23: MeetingInfo(venue=23, title="第67回佐賀県選手権 唐津ぴ~ぷる杯", day_label="第2日"),
         24: MeetingInfo(venue=24, title="大村ナイター", day_label="第6日"),
+        22: MeetingInfo(venue=22, title="", day_label="初日"),
     }
     race_details = [
-        RaceDetail(day=today, venue=23, no=1, title="唐津1R戦", deadline=d1),
-        RaceDetail(day=today, venue=23, no=2, title="唐津2R戦", deadline=d2),
-        RaceDetail(day=today, venue=24, no=1, title="大村1R戦", deadline=d3),
+        RaceDetail(day=today, venue=23, no=1, title="唐津終了戦", deadline=d_past),
+        RaceDetail(day=today, venue=23, no=2, title="唐津2R特賞", deadline=d1),
+        RaceDetail(day=today, venue=23, no=3, title="唐津3R一般", deadline=d2),
+        RaceDetail(day=today, venue=24, no=1, title="大村見送り戦", deadline=d3),
+        RaceDetail(day=today, venue=22, no=1, title="福岡未記録戦", deadline=d4),
     ]
 
     monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("ZEEBRA_DISABLE_WEATHER", raising=False)
     monkeypatch.setattr("zeebra.races._extract", lambda _path: "dummy-program")
     monkeypatch.setattr("zeebra.venue_info.parse_meetings", lambda _text, _day: (meetings, race_details))
+    monkeypatch.setattr(
+        "zeebra.venue_info.fetch_weather",
+        lambda venues: (
+            {
+                23: {
+                    "temp_c": 14.5,
+                    "weather_code": 0,
+                    "icon": "☀️",
+                    "label": "快晴",
+                    "wind_ms": 3.2,
+                    "wind_dir": "北西",
+                }
+            }
+            if 23 in venues
+            else {}
+        ),
+    )
 
     def _assert_no_magic_dump(app):
         assert not app.exception
@@ -971,55 +1027,207 @@ def test_開催場カードクリックで選択場に絞り込みトグルと�
         texts = [m.value for m in app.markdown] + [c.value for c in app.caption] + [t.value for t in app.text]
         assert all("DeltaGenerator" not in text for text in texts)
 
-    # 初期状態: 全場横断で3レース表示
+    def _get_open_dialog(app):
+        event_block = app._tree[2]
+        dialogs = [child for child in event_block.children.values() if getattr(child, "type", None) == "dialog"]
+        return dialogs[0] if dialogs else None
+
+    # 初期状態: ダイアログなし、ボタンは「🔥 かけ方を見る (N点)」/「かけ方を見る」、全場タイムライン表示
     at = AppTest.from_file(APP_PATH).run(timeout=15)
     _assert_no_magic_dump(at)
-    assert "selected_venue" not in at.session_state or at.session_state["selected_venue"] is None
-    assert "本日のレース一覧" in [s.value for s in at.subheader]
-    race_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
-    assert race_el.value["レース名"].to_list() == ["唐津1R戦", "唐津2R戦", "大村1R戦"]
-
-    # 唐津 (23) カードをクリック: selected_venue=23 に切り替わり、唐津のみに絞られる
-    at.button(key="venue_card_23").click().run(timeout=15)
-    _assert_no_magic_dump(at)
-    assert at.session_state["selected_venue"] == 23
-    assert "23 唐津 のレース・買い方" in [s.value for s in at.subheader]
-    assert at.button(key="venue_card_23").label == "選択中（全場へ戻す）"
+    assert _get_open_dialog(at) is None
+    assert at.button(key="venue_card_23").label == "🔥 かけ方を見る (2点)"
     assert at.button(key="venue_card_24").label == "かけ方を見る"
-    assert at.button(key="reset_selected_venue").label == "全場表示に戻す"
-    race_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
-    assert race_el.value["場"].to_list() == ["23 唐津", "23 唐津"]
-    assert race_el.value["レース名"].to_list() == ["唐津1R戦", "唐津2R戦"]
-    pick_tables = [d.value for d in at.dataframe if "EV" in d.value.columns]
-    assert pick_tables and pick_tables[0]["場"].to_list() == ["23 唐津"]
+    assert at.button(key="venue_card_22").label == "かけ方を見る"
+    assert "selected_venue" not in at.session_state
+    assert any("全3場を横断した締切時刻順タイムライン（行クリックで1レース詳細）" in c.value for c in at.caption)
+    timeline_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
+    assert timeline_el.value["レース名"].to_list() == [
+        "唐津2R特賞",
+        "唐津3R一般",
+        "大村見送り戦",
+        "福岡未記録戦",
+        "唐津終了戦",
+    ]
 
-    # 大村 (24) カードをクリック: 大村のみに絞られ、EV候補なしメッセージが出る
-    at.button(key="venue_card_24").click().run(timeout=15)
-    _assert_no_magic_dump(at)
-    assert at.session_state["selected_venue"] == 24
-    assert "24 大村 のレース・買い方" in [s.value for s in at.subheader]
-    race_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
-    assert race_el.value["場"].to_list() == ["24 大村"]
-    assert race_el.value["レース名"].to_list() == ["大村1R戦"]
-    assert any("この開催場で通知ルール" in c.value for c in at.caption)
-
-    # 同じ大村 (24) カードをもう一度押すと選択解除されて全場表示に戻る
-    at.button(key="venue_card_24").click().run(timeout=15)
-    _assert_no_magic_dump(at)
-    assert at.session_state["selected_venue"] is None
-    assert "本日のレース一覧" in [s.value for s in at.subheader]
-    race_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
-    assert race_el.value["レース名"].to_list() == ["唐津1R戦", "唐津2R戦", "大村1R戦"]
-
-    # 再び唐津 (23) を選択し、「全場表示に戻す」ボタンで全場表示に戻る
+    # パターン1: 買い目あり（23 唐津）モーダルを開く
     at.button(key="venue_card_23").click().run(timeout=15)
-    assert at.session_state["selected_venue"] == 23
-    at.button(key="reset_selected_venue").click().run(timeout=15)
     _assert_no_magic_dump(at)
-    assert at.session_state["selected_venue"] is None
-    assert "本日のレース一覧" in [s.value for s in at.subheader]
-    race_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
-    assert race_el.value["レース名"].to_list() == ["唐津1R戦", "唐津2R戦", "大村1R戦"]
+    assert "selected_venue" not in at.session_state
+    assert not any(b.label == "全場表示に戻す" for b in at.button)
+
+    # 下の全場タイムラインは全場のまま維持される
+    timeline_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
+    assert len(timeline_el.value) == 5
+    assert set(timeline_el.value["場"].to_list()) == {"23 唐津", "24 大村", "22 福岡"}
+
+    dlg = _get_open_dialog(at)
+    assert dlg is not None
+    assert dlg.proto.dialog.title == "23 唐津 — 第67回佐賀県選手権 唐津ぴ~ぷる杯"
+    assert dlg.proto.dialog.width == dlg.proto.dialog.LARGE
+
+    dlg_captions = [c.value for c in dlg.caption]
+    assert any("佐賀県" in c and "第2日" in c and "進捗 2/3 R" in c and "☀️ 快晴" in c for c in dlg_captions)
+    assert any("どこに何枚（現在の買い目）" in m.value for m in dlg.markdown)
+    assert any("全レースと買い方" in m.value for m in dlg.markdown)
+
+    dlg_metrics = {m.label: m for m in dlg.metric}
+    gray = dlg_metrics["買い目点数"].proto.MetricColor.GRAY
+    assert dlg_metrics["買い目点数"].value == "2点"
+    assert dlg_metrics["合計枚数"].value == "3枚"
+    assert dlg_metrics["合計金額"].value == "300円"
+    assert dlg_metrics["買い目点数"].color == gray
+    assert dlg_metrics["合計枚数"].color == gray
+    assert dlg_metrics["合計金額"].color == gray
+
+    # 買い目表: 未終了分のみ、(deadline, -ev) 順で単勝1(1枚/100円) -> 2連単1-2(2枚/200円)
+    picks_df = next(d.value for d in dlg.dataframe if "枚数" in d.value.columns)
+    assert list(picks_df.columns) == [
+        "締切",
+        "R",
+        "レース名",
+        "券種",
+        "組",
+        "枚数",
+        "金額",
+        "的中確率",
+        "オッズ",
+        "EV",
+        "通知",
+    ]
+    assert len(picks_df) == 2
+    assert picks_df["券種"].to_list() == ["単勝", "2連単"]
+    assert picks_df["組"].to_list() == ["1", "1-2"]
+    assert picks_df["枚数"].to_list() == ["1枚", "2枚"]
+    assert picks_df["金額"].to_list() == ["100円", "200円"]
+    assert picks_df["通知"].to_list() == ["済", "済"]
+
+    # 全レースと買い方: 未終了昇順 -> 終了済昇順、人間向けかけ方表記
+    all_races_df = next(d.value for d in dlg.dataframe if "かけ方" in d.value.columns)
+    assert list(all_races_df.columns) == ["締切", "R", "レース名", "状態", "かけ方"]
+    assert all_races_df["レース名"].to_list() == ["唐津2R特賞", "唐津3R一般", "唐津終了戦"]
+    assert all_races_df["かけ方"].to_list() == [
+        "単勝 1 を1枚 (100円) / 2連単 1-2 を2枚 (200円)",
+        "未記録（締切5分前に計算）",
+        "単勝 1 を1枚 (100円)",
+    ]
+
+    # 1着予測確率 expander（既定閉じ）
+    prob_expanders = [e for e in dlg.expander if e.label == "1着予測確率（記録済レース）"]
+    assert len(prob_expanders) == 1
+    assert not prob_expanders[0].proto.expanded
+    prob_df = prob_expanders[0].dataframe[0].value
+    assert list(prob_df.columns) == ["締切", "R", "レース名", "1号艇", "2号艇", "3号艇", "4号艇", "5号艇", "6号艇"]
+    assert prob_df["1号艇"].to_list() == ["58.0%", "50.0%"]
+
+    # パターン2: 記録済みだが候補なし（24 大村）
+    at.button(key="venue_card_24").click().run(timeout=15)
+    _assert_no_magic_dump(at)
+    dlg = _get_open_dialog(at)
+    assert dlg is not None
+    assert dlg.proto.dialog.title == "24 大村 — 大村ナイター"
+    assert any("天候: 取得不可" in c.value for c in dlg.caption)
+    assert any(
+        "現在の記録済みレースでは、通知ルール（確率10%以上・EV>1.05）を満たす買い目はありません（見送り推奨）。"
+        in i.value
+        for i in dlg.info
+    )
+    assert not dlg.metric
+    all_races_df = next(d.value for d in dlg.dataframe if "かけ方" in d.value.columns)
+    assert all_races_df["かけ方"].to_list() == ["見送り"]
+    assert len([e for e in dlg.expander if e.label == "1着予測確率（記録済レース）"]) == 1
+
+    # パターン3: 未記録のみ・タイトルなし（22 福岡）
+    at.button(key="venue_card_22").click().run(timeout=15)
+    _assert_no_magic_dump(at)
+    dlg = _get_open_dialog(at)
+    assert dlg is not None
+    assert dlg.proto.dialog.title == "22 福岡"
+    assert any("天候: 取得不可" in c.value for c in dlg.caption)
+    assert any(
+        "まだオッズ未記録のため買い目は未確定です（各レース締切5分前に自動取得・計算します）。" in i.value
+        for i in dlg.info
+    )
+    assert not dlg.metric
+    all_races_df = next(d.value for d in dlg.dataframe if "かけ方" in d.value.columns)
+    assert all_races_df["かけ方"].to_list() == ["未記録（締切5分前に計算）"]
+    assert not dlg.expander
+
+    # 下の全場タイムラインは依然として全場表示のまま
+    timeline_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
+    assert len(timeline_el.value) == 5
+
+
+def test_モーダル関数は未終了複数レースの買い目を締切とEV順で集計する():
+    def _modal_app():
+        from datetime import datetime
+
+        from zeebra.dashboard import _show_venue_modal
+        from zeebra.schedule import JST
+        from zeebra.venue_info import MeetingInfo
+
+        venue_races = [
+            {
+                "venue": 23,
+                "no": 2,
+                "deadline": datetime(2026, 12, 30, 12, 0, tzinfo=JST),
+                "deadline_str": "12:00",
+                "meeting_title": "唐津カップ",
+                "race_title": "後半戦",
+                "recorded": True,
+                "finished": False,
+                "picks": [{"kind": "単勝", "ticket": "2", "yen": 300, "prob": 0.30, "odds": 4.5, "ev": 1.35}],
+                "max_ev": 1.35,
+                "hot_level": "super",
+                "win_probs": [0.25, 0.30, 0.15, 0.12, 0.10, 0.08],
+                "notified": False,
+                "status_label": "記録済",
+                "ev_label": "🔥🔥 1.35 (1点)",
+            },
+            {
+                "venue": 23,
+                "no": 1,
+                "deadline": datetime(2026, 12, 30, 11, 30, tzinfo=JST),
+                "deadline_str": "11:30",
+                "meeting_title": "唐津カップ",
+                "race_title": "前半戦",
+                "recorded": True,
+                "finished": False,
+                "picks": [
+                    {"kind": "2連単", "ticket": "1-3", "yen": 100, "prob": 0.15, "odds": 7.5, "ev": 1.125},
+                    {"kind": "単勝", "ticket": "1", "yen": 200, "prob": 0.55, "odds": 2.3, "ev": 1.265},
+                ],
+                "max_ev": 1.265,
+                "hot_level": "super",
+                "win_probs": [0.55, 0.15, 0.10, 0.08, 0.07, 0.05],
+                "notified": True,
+                "status_label": "記録済",
+                "ev_label": "🔥🔥 1.26 (2点)",
+            },
+        ]
+        _show_venue_modal(
+            23,
+            MeetingInfo(venue=23, title="唐津カップ", day_label="第3日"),
+            venue_races,
+            {"icon": "🌤️", "label": "晴れ", "temp_c": 16.0, "wind_ms": 2.0, "wind_dir": "南"},
+        )
+
+    at = AppTest.from_function(_modal_app).run(timeout=15)
+    assert not at.exception
+    assert not at.help
+    texts = [m.value for m in at.markdown] + [c.value for c in at.caption] + [t.value for t in at.text]
+    assert all("DeltaGenerator" not in text for text in texts)
+
+    dlg = next(child for child in at._tree[2].children.values() if getattr(child, "type", None) == "dialog")
+    assert dlg.proto.dialog.title == "23 唐津 — 唐津カップ"
+    metrics = {m.label: m.value for m in dlg.metric}
+    assert metrics == {"買い目点数": "3点", "合計枚数": "6枚", "合計金額": "600円"}
+
+    picks_df = next(d.value for d in dlg.dataframe if "枚数" in d.value.columns)
+    assert picks_df["R"].to_list() == [1, 1, 2]
+    assert picks_df["組"].to_list() == ["1", "1-3", "2"]
+    assert picks_df["枚数"].to_list() == ["2枚", "1枚", "3枚"]
+    assert picks_df["金額"].to_list() == ["200円", "100円", "300円"]
 
 
 def test_ML精度推移タブに読み方講座expanderが描画されmagicダンプが出ない(tmp_path, monkeypatch):
