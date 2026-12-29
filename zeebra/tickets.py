@@ -28,13 +28,17 @@ _HITS = {kind: np.array([[_WINS[kind](t, o) for t in ts] for o in ORDERS], float
 _I, _J, _K = np.array(ORDERS).T - 1
 
 
-def order_probs(win, second=1.0, third=1.0):
+def order_probs(win, second=1.0, third=1.0, lane2=None, lane3=None):
     """1着確率(レース×6艇)から着順確率(レース×120通り)を求める。
 
-    2着は残り5艇、3着は残り4艇から、1着確率の second 乗、third 乗に比例して決まるとみなす。
-    1なら1着と同じだけ強さが効き、0に近いほど残りの艇は互角になる。
+    2着は残り5艇、3着は残り4艇から、1着確率の second 乗、third 乗に
+    艇番ごとの補正(lane2, lane3)を掛けた値に比例して決まるとみなす。
     """
     s, t = win**second, win**third
+    if lane2 is not None:
+        s = s * lane2
+    if lane3 is not None:
+        t = t * lane3
     p2 = s[:, _J] / (s.sum(1, keepdims=True) - s[:, _I])
     p3 = t[:, _K] / (t.sum(1, keepdims=True) - t[:, _I] - t[:, _J])
     return win[:, _I] * p2 * p3

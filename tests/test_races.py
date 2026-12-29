@@ -58,6 +58,8 @@ def test_選手の成績と展示タイムを艇番順に読む():
     assert race.racers[2] == (3, 6.44, 44.14, 6.06, 43.75, 31.85, 30.17)
     assert race.racers[5] == (2, 7.87, 100.0, 3.22, 11.11, 38.33, 26.85)
     assert race.exhibition == (6.98, 6.86, 6.97, 6.96, None, 7.00)
+    assert race.ages == (21, 40, 45, 27, 21, 19)
+    assert race.series == (6.0, 1.5, 4.0, 10 / 3, 5.0, 4.0)
 
 
 def test_全券種の払戻金と返還対象の艇を読む():

@@ -9,7 +9,9 @@ from pathlib import Path
 CLASSES = {"B2": 0, "B1": 1, "A2": 2, "A1": 3}
 RATE = r"\s*(\d+\.\d\d)"
 PCT = r"(?:100\.00|\s+\d{1,2}\.\d\d)"
-RACER = re.compile(rf"([1-6]) \d{{4}}.*?(A1|A2|B1|B2){RATE * 4}\s*\d{{1,3}}({PCT})\s*\d{{1,3}}({PCT})")
+RACER = re.compile(
+    rf"([1-6]) \d{{4}}.*?(\d{{2}})\D{{2}}\d{{2}}(A1|A2|B1|B2){RATE * 4}\s*\d{{1,3}}({PCT})\s*\d{{1,3}}({PCT})(?: (.{{0,12}}))?"
+)
 RACE_HEAD = re.compile(r"\s+(\d{1,2})R\s.*H\d+m.*風\s+\S*\s+(\d+)m\s+波\s+(\d+)cm")
 FINISH = re.compile(r"\s+(\S{1,2})\s+([1-6]) \d{4} .*?\d+\s+\d+\s+(?:(\d\.\d\d)|K)\s")
 KIND = re.compile(r"\s+(単勝|複勝|2連単|2連複|拡連複|3連単|3連複)\s")
@@ -27,10 +29,17 @@ class Race:
     order: tuple  # 3着までの艇番
     void: frozenset  # フライング・出遅れ・欠場で返還になる艇番
     payouts: dict  # 券種 → {当たりの組: 100円あたりの払戻金}
+    ages: tuple = ()  # 艇番順の年齢
+    series: tuple = ()  # 艇番順の今節成績の平均着順。未出走は None
 
 
 def _lines(text):
     return unicodedata.normalize("NFKC", text).splitlines()
+
+
+def _series_avg(text):
+    places = [int(c) for c in (text or "") if c in "123456"]
+    return sum(places) / len(places) if places else None
 
 
 def _program(text):
@@ -41,7 +50,12 @@ def _program(text):
         elif m := re.match(r"\s*(\d{1,2})R\s.*締切予定", line):
             no = int(m[1])
         elif m := RACER.match(line):
-            races.setdefault((venue, no), {})[int(m[1])] = (CLASSES[m[2]], *map(float, m.groups()[2:]))
+            groups = m.groups()
+            races.setdefault((venue, no), {})[int(groups[0])] = (
+                (CLASSES[groups[2]], *map(float, groups[3:9])),
+                int(groups[1]),
+                _series_avg(groups[9]),
+            )
     return races
 
 
@@ -83,13 +97,15 @@ def parse(day, program, results):
                     day,
                     venue,
                     no,
-                    tuple(racers[b] for b in range(1, 7)),
+                    tuple(racers[b][0] for b in range(1, 7)),
                     tuple(r["exhibition"][b] for b in range(1, 7)),
                     r["wind"],
                     r["wave"],
                     order,
                     frozenset(b for b, place in r["place"].items() if place[0] in "FLK"),
                     r["payouts"],
+                    tuple(racers[b][1] for b in range(1, 7)),
+                    tuple(racers[b][2] for b in range(1, 7)),
                 )
             )
     return races
