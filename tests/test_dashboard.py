@@ -451,6 +451,7 @@ def test_本日の開催場とこれからのレースと天候とレース名�
 
     assert "本日の開催場" in subheaders
     assert "本日のレース一覧" in subheaders
+    assert any('data-role="timeline-scale"' in m for m in markdowns)
     karatsu_cards = [m for m in markdowns if "23 唐津（佐賀県） / 第2日" in m]
     omura_cards = [m for m in markdowns if "24 大村（長崎県） / 第6日" in m]
     assert len(karatsu_cards) == 1
@@ -465,12 +466,14 @@ def test_本日の開催場とこれからのレースと天候とレース名�
     assert f"{d1.strftime('%H:%M')}〜{d2.strftime('%H:%M')}" in karatsu_card
     assert "☀️ 快晴  14.5℃  風 北西 3.2m/s" in karatsu_card
     assert "🔥" in karatsu_card
+    assert 'data-role="timeline-bar"' in karatsu_card
 
     omura_card = omura_cards[0]
     assert 'title="年末感謝競走"' in omura_card
     assert "0/1 R" in omura_card
     assert "天候: 取得不可" in omura_card
     assert "🔥" not in omura_card
+    assert 'data-role="timeline-bar"' in omura_card
 
     assert not at.help
     assert all("DeltaGenerator" not in text for text in markdowns + captions + [t.value for t in at.text])
@@ -1472,3 +1475,232 @@ def test_運用ログタブは欠損があるとき警告と内訳を出し空�
     assert empty_metrics["学習データ期間"].delta == "0日"
     assert empty_metrics["成績 / 番組表の欠損"].value == "0 日"
     assert not empty_ops.warning
+
+
+def test_タイムラインバー計算は通常時間帯と軸外クランプと最小幅と現在時刻ラインを返す():
+    from zeebra.dashboard import _timeline_bar_metrics
+
+    # 通常時間帯: 08:00〜22:00 (14時間 = 840分) の中で 08:42〜15:42 (7時間 = 50%)、現在 15:00 (50%)
+    normal = _timeline_bar_metrics(
+        datetime(2026, 12, 30, 8, 42, tzinfo=JST),
+        datetime(2026, 12, 30, 15, 42, tzinfo=JST),
+        datetime(2026, 12, 30, 15, 0, tzinfo=JST),
+    )
+    assert normal["left_pct"] == pytest.approx(5.0)
+    assert normal["width_pct"] == pytest.approx(50.0)
+    assert normal["now_pct"] == pytest.approx(50.0)
+
+    # 軸外クランプ（両端はみ出し）+ 現在時刻が軸より前 (07:59 -> None)
+    clamped_wide = _timeline_bar_metrics(
+        datetime(2026, 12, 30, 7, 0, tzinfo=JST),
+        datetime(2026, 12, 30, 23, 0, tzinfo=JST),
+        datetime(2026, 12, 30, 7, 59, tzinfo=JST),
+    )
+    assert clamped_wide["left_pct"] == pytest.approx(0.0)
+    assert clamped_wide["width_pct"] == pytest.approx(100.0)
+    assert clamped_wide["now_pct"] is None
+
+    # 軸より前に完全収束 (06:00〜07:30) -> 左端 0% で最小幅 1.0%、現在時刻 08:00 は境界内 0.0%
+    before_axis = _timeline_bar_metrics(
+        datetime(2026, 12, 30, 6, 0, tzinfo=JST),
+        datetime(2026, 12, 30, 7, 30, tzinfo=JST),
+        datetime(2026, 12, 30, 8, 0, tzinfo=JST),
+    )
+    assert before_axis["left_pct"] == pytest.approx(0.0)
+    assert before_axis["width_pct"] == pytest.approx(1.0)
+    assert before_axis["now_pct"] == pytest.approx(0.0)
+
+    # 軸より後に完全収束 (22:15〜23:00) -> 最小幅 1.0% がはみ出さないよう left=99.0%、現在時刻 22:01 -> None
+    after_axis = _timeline_bar_metrics(
+        datetime(2026, 12, 30, 22, 15, tzinfo=JST),
+        datetime(2026, 12, 30, 23, 0, tzinfo=JST),
+        datetime(2026, 12, 30, 22, 1, tzinfo=JST),
+    )
+    assert after_axis["left_pct"] == pytest.approx(99.0)
+    assert after_axis["width_pct"] == pytest.approx(1.0)
+    assert after_axis["now_pct"] is None
+
+    # 1レースのみの同刻開催 (15:00〜15:00) -> 最小幅 1.0%、現在時刻 22:00 は境界内 100.0%
+    single_race = _timeline_bar_metrics(
+        datetime(2026, 12, 30, 15, 0, tzinfo=JST),
+        datetime(2026, 12, 30, 15, 0, tzinfo=JST),
+        datetime(2026, 12, 30, 22, 0, tzinfo=JST),
+    )
+    assert single_race["left_pct"] == pytest.approx(50.0)
+    assert single_race["width_pct"] == pytest.approx(1.0)
+    assert single_race["now_pct"] == pytest.approx(100.0)
+
+    # 時刻未定 (None) でもエラーなく now_pct のみ返す
+    missing = _timeline_bar_metrics(None, None, datetime(2026, 12, 30, 15, 0, tzinfo=JST))
+    assert missing == {"left_pct": None, "width_pct": None, "now_pct": pytest.approx(50.0)}
+
+
+def test_開催場タイムラインHTMLはバー色分けと現在時刻赤ラインとエスケープとスケールヘッダを描画する():
+    from zeebra.dashboard import (
+        _BAR_COLOR_ACTIVE,
+        _BAR_COLOR_EV,
+        _BAR_COLOR_FINISHED,
+        _BAR_NOW_COLOR,
+        _timeline_scale_header_html,
+        _venue_card_html,
+    )
+
+    scale_html = _timeline_scale_header_html()
+    for tick in ("08:00", "11:00", "14:00", "17:00", "20:00", "22:00"):
+        assert tick in scale_html
+
+    ev_html = _venue_card_html(
+        title="<b>EV場</b>",
+        venue_header="05 多摩川（東京都） / 第5日",
+        progress_text="3/12 R",
+        time_range="08:35〜14:08",
+        weather_text="☀️ 快晴",
+        all_finished=False,
+        has_upcoming_ev=True,
+        bar_metrics={"left_pct": 4.17, "width_pct": 39.64, "now_pct": 25.0},
+    )
+    assert "<b>" not in ev_html
+    assert "&lt;b&gt;EV場&lt;/b&gt;" in ev_html
+    assert 'data-role="timeline-track"' in ev_html
+    assert 'data-role="timeline-bar"' in ev_html
+    assert "left: 4.17%; width: 39.64%;" in ev_html
+    assert f"background: {_BAR_COLOR_EV};" in ev_html
+    assert 'data-role="timeline-now"' in ev_html
+    assert f"left: 25.00%; width: 2px; background: {_BAR_NOW_COLOR};" in ev_html
+
+    normal_html = _venue_card_html(
+        title="通常開催",
+        venue_header="06 浜名湖（静岡県） / 第1日",
+        progress_text="0/12 R",
+        time_range="10:30〜16:30",
+        weather_text=None,
+        all_finished=False,
+        has_upcoming_ev=False,
+        bar_metrics={"left_pct": 17.86, "width_pct": 42.86, "now_pct": None},
+    )
+    assert f"background: {_BAR_COLOR_ACTIVE};" in normal_html
+    assert 'data-role="timeline-now"' not in normal_html
+
+    finished_html = _venue_card_html(
+        title="終了開催",
+        venue_header="23 唐津（佐賀県） / 最終日",
+        progress_text="12/12 R",
+        time_range="08:30〜14:00",
+        weather_text=None,
+        all_finished=True,
+        has_upcoming_ev=True,
+        bar_metrics={"left_pct": 3.57, "width_pct": 39.29, "now_pct": 60.0},
+    )
+    assert "opacity: 0.55;" in finished_html
+    assert f"background: {_BAR_COLOR_FINISHED};" in finished_html
+    assert "🔥" not in finished_html
+    assert 'data-role="timeline-now"' in finished_html
+
+
+def test_本日の開催場は開始時刻順の縦積みタイムラインと現在時刻赤ラインとモーダル起動を描画する(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 30, 14, 30, tzinfo=JST)
+    today = "20261230"
+
+    (tmp_path / f"b{today[2:]}.lzh").write_bytes(b"placeholder")
+    preds_dir = tmp_path / "predictions"
+    preds_dir.mkdir(parents=True)
+    # 06 浜名湖 (デイ・同率 10:30 開始、場コード昇順で 12 住之江より上) に未終了 EV 候補を1点付与
+    pred = {
+        "captured_at": "2026-12-30T14:35:00+09:00",
+        "day": today,
+        "venue": 6,
+        "no": 9,
+        "scheduled_deadline": "2026-12-30T14:40:00+09:00",
+        "page_deadline": "14:40",
+        "lead_minutes": 5,
+        "win_probs": [0.55, 0.15, 0.10, 0.08, 0.07, 0.05],
+        "picks": [{"kind": "単勝", "ticket": "1", "yen": 100, "prob": 0.55, "odds": 2.2, "ev": 1.21}],
+        "notified": True,
+    }
+    (preds_dir / f"{today}.jsonl").write_text(json.dumps(pred) + "\n", encoding="utf-8")
+
+    # 並び順の検証ポイント:
+    # - 23 唐津: モーニング 08:30〜14:00 (14:30 時点で全終了 -> 一番下、opacity: 0.55)
+    # - 18 徳山: モーニング 08:45〜14:50 (次Rは 14:50 でデイの 14:40 より遅いが、開始 08:45 なので 1番目)
+    # - 06 浜名湖: デイ 10:30〜16:30 (12 住之江と同刻開始だが場コード 06 < 12 なので 2番目・EVあり)
+    # - 12 住之江: デイ 10:30〜16:20 (3番目、XSS文字入りタイトル)
+    # - 24 大村: ナイター 15:15〜20:40 (4番目)
+    meetings = {
+        24: MeetingInfo(venue=24, title="大村ナイター杯", day_label="第3日"),
+        12: MeetingInfo(venue=12, title="<img src=x onerror=alert(1)> 住之江デイレース", day_label="第2日"),
+        6: MeetingInfo(venue=6, title="浜名湖デイカップ", day_label="第4日"),
+        18: MeetingInfo(venue=18, title="徳山モーニング杯", day_label="第1日"),
+        23: MeetingInfo(venue=23, title="唐津早朝カップ", day_label="最終日"),
+    }
+    race_details = [
+        RaceDetail(day=today, venue=23, no=1, title="唐津1R", deadline=datetime(2026, 12, 30, 8, 30, tzinfo=JST)),
+        RaceDetail(day=today, venue=23, no=12, title="唐津12R", deadline=datetime(2026, 12, 30, 14, 0, tzinfo=JST)),
+        RaceDetail(day=today, venue=18, no=1, title="徳山1R", deadline=datetime(2026, 12, 30, 8, 45, tzinfo=JST)),
+        RaceDetail(day=today, venue=18, no=12, title="徳山12R", deadline=datetime(2026, 12, 30, 14, 50, tzinfo=JST)),
+        RaceDetail(day=today, venue=6, no=1, title="浜名湖1R", deadline=datetime(2026, 12, 30, 10, 30, tzinfo=JST)),
+        RaceDetail(day=today, venue=6, no=9, title="浜名湖9R", deadline=datetime(2026, 12, 30, 14, 40, tzinfo=JST)),
+        RaceDetail(day=today, venue=6, no=12, title="浜名湖12R", deadline=datetime(2026, 12, 30, 16, 30, tzinfo=JST)),
+        RaceDetail(day=today, venue=12, no=1, title="住之江1R", deadline=datetime(2026, 12, 30, 10, 30, tzinfo=JST)),
+        RaceDetail(day=today, venue=12, no=12, title="住之江12R", deadline=datetime(2026, 12, 30, 16, 20, tzinfo=JST)),
+        RaceDetail(day=today, venue=24, no=1, title="大村1R", deadline=datetime(2026, 12, 30, 15, 15, tzinfo=JST)),
+        RaceDetail(day=today, venue=24, no=12, title="大村12R", deadline=datetime(2026, 12, 30, 20, 40, tzinfo=JST)),
+    ]
+
+    monkeypatch.setattr("zeebra.dashboard._extract", lambda _path: "dummy-program")
+    monkeypatch.setattr("zeebra.dashboard.parse_meetings", lambda _text, _day: (meetings, race_details))
+
+    def _today_app(data_dir_str, now_iso):
+        from datetime import datetime
+        from pathlib import Path
+
+        from zeebra.dashboard import _render_today
+
+        _render_today(Path(data_dir_str), {}, now=datetime.fromisoformat(now_iso))
+
+    at = AppTest.from_function(_today_app, args=(str(tmp_path), now.isoformat())).run(timeout=15)
+    assert not at.exception
+    assert not at.warning
+    assert not at.help
+    all_texts = [m.value for m in at.markdown] + [c.value for c in at.caption] + [t.value for t in at.text]
+    assert all("DeltaGenerator" not in text for text in all_texts)
+
+    # 薄い1行スケールヘッダが出ている
+    scale_blocks = [m.value for m in at.markdown if 'data-role="timeline-scale"' in m.value]
+    assert len(scale_blocks) == 1
+    for tick in ("08:00", "11:00", "14:00", "17:00", "20:00", "22:00"):
+        assert tick in scale_blocks[0]
+
+    # 縦積みタイムラインの並び順: 18 徳山 -> 06 浜名湖 -> 12 住之江 -> 24 大村 -> 23 唐津(全終了)
+    venue_blocks = [m.value for m in at.markdown if 'data-role="timeline-track"' in m.value]
+    assert len(venue_blocks) == 5
+    expected_headers = [
+        "18 徳山（山口県） / 第1日",
+        "06 浜名湖（静岡県） / 第4日",
+        "12 住之江（大阪府） / 第2日",
+        "24 大村（長崎県） / 第3日",
+        "23 唐津（佐賀県） / 最終日",
+    ]
+    for block, expected_header in zip(venue_blocks, expected_headers, strict=True):
+        assert expected_header in block
+        assert 'data-role="timeline-bar"' in block
+        assert 'data-role="timeline-now"' in block
+        assert "left: 46.43%; width: 2px;" in block
+
+    # XSS エスケープと色分けと全終了ミュートの確認
+    assert "<img " not in venue_blocks[2]
+    assert "&lt;img src=x onerror=alert(1)&gt; 住之江デイレース" in venue_blocks[2]
+    assert "background: #f97316;" in venue_blocks[1]
+    assert "background: #3b82f6;" in venue_blocks[0]
+    assert "background: #9ca3af;" in venue_blocks[4]
+    assert "opacity: 0.55;" in venue_blocks[4]
+    assert "（終了）" in venue_blocks[4]
+
+    # 右ボタンラベルとクリック時のモーダル起動確認
+    assert at.button(key="venue_card_6").label == "🔥 かけ方を見る (1点)"
+    assert at.button(key="venue_card_24").label == "かけ方を見る"
+    at.button(key="venue_card_6").click().run(timeout=15)
+    assert not at.exception
+    assert not at.help
+    dialogs = [child for child in at._tree[2].children.values() if getattr(child, "type", None) == "dialog"]
+    assert len(dialogs) == 1
+    assert dialogs[0].proto.dialog.title == "06 浜名湖 — 浜名湖デイカップ"

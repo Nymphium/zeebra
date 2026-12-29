@@ -9,7 +9,7 @@ import json
 import os
 import re
 import subprocess
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import altair as alt
@@ -578,6 +578,82 @@ def _show_venue_modal(venue, meeting, venue_races, weather):
     _dialog()
 
 
+_TIMELINE_AXIS_START_HOUR = 8
+_TIMELINE_AXIS_END_HOUR = 22
+_TIMELINE_SCALE_HOURS = (8, 11, 14, 17, 20, 22)
+_BAR_COLOR_ACTIVE = "#3b82f6"
+_BAR_COLOR_EV = "#f97316"
+_BAR_COLOR_FINISHED = "#9ca3af"
+_BAR_NOW_COLOR = "#ef4444"
+
+
+def _timeline_bar_metrics(start_dt, end_dt, now_dt, axis_start_hour=8, axis_end_hour=22):
+    """08:00〜22:00 軸上の開催時間バー位置と現在時刻ライン位置（%）を返す。"""
+    ref_dt = start_dt or end_dt or now_dt
+    if ref_dt is None:
+        return {"left_pct": None, "width_pct": None, "now_pct": None}
+
+    tz = ref_dt.tzinfo or JST
+    day_start = datetime(ref_dt.year, ref_dt.month, ref_dt.day, 0, 0, tzinfo=tz)
+    axis_start = day_start + timedelta(hours=axis_start_hour)
+    axis_end = day_start + timedelta(hours=axis_end_hour)
+    total_sec = (axis_end - axis_start).total_seconds()
+    if total_sec <= 0:
+        return {"left_pct": None, "width_pct": None, "now_pct": None}
+
+    def _to_pct(dt):
+        dt_aware = dt if dt.tzinfo is not None else dt.replace(tzinfo=tz)
+        return (dt_aware - axis_start).total_seconds() / total_sec * 100.0
+
+    if start_dt is not None and end_dt is not None:
+        raw_start = _to_pct(start_dt)
+        raw_end = _to_pct(end_dt)
+        if raw_end < raw_start:
+            raw_start, raw_end = raw_end, raw_start
+        clamped_start = max(0.0, min(100.0, raw_start))
+        clamped_end = max(0.0, min(100.0, raw_end))
+        width_pct = max(1.0, min(100.0, clamped_end - clamped_start))
+        left_pct = max(0.0, min(clamped_start, 100.0 - width_pct))
+    else:
+        left_pct = None
+        width_pct = None
+
+    if now_dt is not None:
+        raw_now = _to_pct(now_dt)
+        now_pct = float(raw_now) if 0.0 <= raw_now <= 100.0 else None
+    else:
+        now_pct = None
+
+    return {"left_pct": left_pct, "width_pct": width_pct, "now_pct": now_pct}
+
+
+def _timeline_scale_header_html(
+    *,
+    axis_start_hour=_TIMELINE_AXIS_START_HOUR,
+    axis_end_hour=_TIMELINE_AXIS_END_HOUR,
+    ticks=_TIMELINE_SCALE_HOURS,
+):
+    span = axis_end_hour - axis_start_hour
+    if span <= 0:
+        return ""
+    items = []
+    for hour in ticks:
+        pct = max(0.0, min(100.0, (hour - axis_start_hour) / span * 100.0))
+        label = html.escape(f"{hour:02d}:00", quote=True)
+        if pct <= 0.0:
+            pos_style = "left: 0%;"
+        elif pct >= 100.0:
+            pos_style = "right: 0%;"
+        else:
+            pos_style = f"left: {pct:.2f}%; transform: translateX(-50%);"
+        items.append(f'<span style="position: absolute; top: 0; {pos_style} white-space: nowrap;">{label}</span>')
+    return (
+        '<div data-role="timeline-scale" style="position: relative; height: 1.15rem; margin: 0 16px -4px 16px; '
+        "font-size: 0.75rem; color: rgba(128, 128, 128, 0.85); "
+        'border-bottom: 1px solid rgba(128, 128, 128, 0.18);">' + "".join(items) + "</div>"
+    )
+
+
 def _venue_card_html(
     *,
     title,
@@ -587,6 +663,7 @@ def _venue_card_html(
     weather_text,
     all_finished=False,
     has_upcoming_ev=False,
+    bar_metrics=None,
 ):
     safe_title = html.escape(title, quote=True)
     safe_header = html.escape(venue_header, quote=True)
@@ -632,7 +709,40 @@ def _venue_card_html(
         + "</div>"
     )
 
-    return f'<div style="{wrapper_style}">{line1}{line2}{line3}</div>'
+    line4 = ""
+    if bar_metrics is not None:
+        left_pct = bar_metrics.get("left_pct")
+        width_pct = bar_metrics.get("width_pct")
+        now_pct = bar_metrics.get("now_pct")
+        if all_finished:
+            bar_color = _BAR_COLOR_FINISHED
+        elif has_upcoming_ev:
+            bar_color = _BAR_COLOR_EV
+        else:
+            bar_color = _BAR_COLOR_ACTIVE
+
+        bar_parts = []
+        if left_pct is not None and width_pct is not None:
+            bar_title = html.escape(f"開催時間 {time_range}" if time_range else "開催時間", quote=True)
+            bar_parts.append(
+                f'<div data-role="timeline-bar" title="{bar_title}" '
+                f'style="position: absolute; top: 0; bottom: 0; left: {left_pct:.2f}%; width: {width_pct:.2f}%; '
+                f'background: {bar_color}; border-radius: 999px;"></div>'
+            )
+        if now_pct is not None:
+            bar_parts.append(
+                '<div data-role="timeline-now" title="現在時刻" '
+                f'style="position: absolute; top: -2px; bottom: -2px; left: {now_pct:.2f}%; width: 2px; '
+                f'background: {_BAR_NOW_COLOR}; transform: translateX(-50%); border-radius: 1px;"></div>'
+            )
+        line4 = (
+            '<div data-role="timeline-track" style="position: relative; height: 9px; '
+            'border-radius: 999px; background: rgba(128, 128, 128, 0.2); margin: 2px 0;">'
+            + "".join(bar_parts)
+            + "</div>"
+        )
+
+    return f'<div style="{wrapper_style}">{line1}{line2}{line3}{line4}</div>'
 
 
 def _build_pick_entries(rows):
@@ -664,8 +774,9 @@ def _build_pick_entries(rows):
     return pick_entries
 
 
-def _render_today(data_dir, status):
-    now = datetime.now(JST)
+def _render_today(data_dir, status, *, now=None):
+    if now is None:
+        now = datetime.now(JST)
     today = now.strftime("%Y%m%d")
     today_short = today[2:]
     meetings, race_details, program_error = _today_program(data_dir, today)
@@ -727,44 +838,64 @@ def _render_today(data_dir, status):
         for r in today_rows:
             rows_by_venue.setdefault(r["venue"], []).append(r)
 
+        venue_bounds = {}
+        for venue in active_venues_set:
+            v_rows = rows_by_venue.get(venue, [])
+            deadlines = [r["deadline"] for r in v_rows if r.get("deadline") is not None]
+            if deadlines:
+                venue_bounds[venue] = (min(deadlines), max(deadlines))
+            else:
+                venue_bounds[venue] = (None, None)
+
         def _venue_sort_key(venue):
             v_rows = rows_by_venue.get(venue, [])
-            v_upcoming = [r for r in v_rows if not r["finished"]]
-            all_finished = bool(v_rows) and not v_upcoming
-            earliest = min((r["deadline"] for r in v_upcoming if r["deadline"] is not None), default=_MAX_DT)
-            return (all_finished, earliest, venue)
+            all_finished = bool(v_rows) and all(r["finished"] for r in v_rows)
+            start_dt, _ = venue_bounds[venue]
+            return (all_finished, start_dt or _MAX_DT, venue)
 
         active_venues = sorted(active_venues_set, key=_venue_sort_key)
 
         st.subheader("本日の開催場")
-        for i in range(0, len(active_venues), 3):
-            cols = st.columns(3)
-            for col, venue in zip(cols, active_venues[i : i + 3]):
-                info = VENUE_INFO.get(venue)
-                prefecture = info[1] if info else ""
-                meeting = meetings.get(venue)
-                day_label = meeting.day_label if meeting else ""
-                meeting_title = meeting.title if meeting else ""
-                v_races = races_by_venue.get(venue, [])
-                v_rows = rows_by_venue.get(venue, [])
-                v_all_finished = bool(v_rows) and all(r["finished"] for r in v_rows)
-                v_upcoming_ev_count = sum(len(r["picks"]) for r in v_rows if not r["finished"])
-                v_has_upcoming_ev = v_upcoming_ev_count > 0
-                v_recorded = sum(1 for r in v_races if (today_short, venue, r.no) in odds_today)
+        hdr_left, _hdr_right = st.columns([5.2, 1.3], vertical_alignment="center")
+        with hdr_left:
+            st.markdown(_timeline_scale_header_html(), unsafe_allow_html=True)
 
-                header = f"{venue_label(venue)}（{prefecture}）" if prefecture else venue_label(venue)
-                if day_label:
-                    header = f"{header} / {day_label}"
-                card_title = meeting_title or header
-                progress_text = f"{v_recorded}/{len(v_races)} R"
-                if v_races:
-                    time_range = f"{v_races[0].deadline.strftime('%H:%M')}〜{v_races[-1].deadline.strftime('%H:%M')}"
-                else:
-                    time_range = ""
-                weather_text = _format_weather(weather_by_venue.get(venue))
-                btn_label = f"🔥 かけ方を見る ({v_upcoming_ev_count}点)" if v_has_upcoming_ev else "かけ方を見る"
+        for venue in active_venues:
+            info = VENUE_INFO.get(venue)
+            prefecture = info[1] if info else ""
+            meeting = meetings.get(venue)
+            day_label = meeting.day_label if meeting else ""
+            meeting_title = meeting.title if meeting else ""
+            v_races = races_by_venue.get(venue, [])
+            v_rows = rows_by_venue.get(venue, [])
+            v_all_finished = bool(v_rows) and all(r["finished"] for r in v_rows)
+            v_upcoming_ev_count = sum(len(r["picks"]) for r in v_rows if not r["finished"])
+            v_has_upcoming_ev = v_upcoming_ev_count > 0
+            v_recorded = sum(1 for r in v_races if (today_short, venue, r.no) in odds_today)
 
-                with col, st.container(border=True):
+            header = f"{venue_label(venue)}（{prefecture}）" if prefecture else venue_label(venue)
+            if day_label:
+                header = f"{header} / {day_label}"
+            card_title = meeting_title or header
+            progress_text = f"{v_recorded}/{len(v_races)} R"
+            start_dt, end_dt = venue_bounds[venue]
+            if start_dt is not None and end_dt is not None:
+                time_range = f"{start_dt.strftime('%H:%M')}〜{end_dt.strftime('%H:%M')}"
+            else:
+                time_range = ""
+            weather_text = _format_weather(weather_by_venue.get(venue))
+            btn_label = f"🔥 かけ方を見る ({v_upcoming_ev_count}点)" if v_has_upcoming_ev else "かけ方を見る"
+            bar_metrics = _timeline_bar_metrics(
+                start_dt,
+                end_dt,
+                now,
+                axis_start_hour=_TIMELINE_AXIS_START_HOUR,
+                axis_end_hour=_TIMELINE_AXIS_END_HOUR,
+            )
+
+            with st.container(border=True):
+                left_col, right_col = st.columns([5.2, 1.3], vertical_alignment="center")
+                with left_col:
                     st.markdown(
                         _venue_card_html(
                             title=card_title,
@@ -774,9 +905,11 @@ def _render_today(data_dir, status):
                             weather_text=weather_text,
                             all_finished=v_all_finished,
                             has_upcoming_ev=v_has_upcoming_ev,
+                            bar_metrics=bar_metrics,
                         ),
                         unsafe_allow_html=True,
                     )
+                with right_col:
                     if st.button(btn_label, key=f"venue_card_{venue}", width="stretch"):
                         _show_venue_modal(venue, meeting, v_rows, weather_by_venue.get(venue))
 
