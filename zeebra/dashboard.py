@@ -148,6 +148,7 @@ def _daily_dataframe(rows):
     for r in rows:
         ev = r.get("ev") or {}
         live = r.get("live") or {}
+        full = r.get("full") or {}
         records.append(
             {
                 "day": r["day"],
@@ -159,6 +160,10 @@ def _daily_dataframe(rows):
                 "baseline_log_loss": r.get("baseline_log_loss"),
                 "win_brier": r.get("win_brier"),
                 "order_log_loss": r.get("order_log_loss"),
+                "full_win_hit_rate": full.get("win_hit_rate"),
+                "full_win_log_loss": full.get("win_log_loss"),
+                "full_win_brier": full.get("win_brier"),
+                "full_order_log_loss": full.get("order_log_loss"),
                 "odds_races": r.get("odds_races", 0),
                 "ev_bets": ev.get("bets", 0),
                 "ev_hits": ev.get("hits", 0),
@@ -181,12 +186,13 @@ def _daily_dataframe(rows):
     return pd.DataFrame(records).sort_values("date").reset_index(drop=True)
 
 
-def _aggregate_calibration(rows):
+def _aggregate_calibration(rows, key=None):
     buckets = {}
     for r in rows:
-        for b in r.get("calibration", []):
-            key = (float(b["lo"]), float(b["hi"]))
-            acc = buckets.setdefault(key, {"n": 0, "prob_sum": 0.0, "hit_sum": 0.0})
+        src = r if key is None else (r.get(key) or {})
+        for b in src.get("calibration") or []:
+            bucket_key = (float(b["lo"]), float(b["hi"]))
+            acc = buckets.setdefault(bucket_key, {"n": 0, "prob_sum": 0.0, "hit_sum": 0.0})
             acc["n"] += int(b["n"])
             acc["prob_sum"] += float(b["prob_sum"])
             acc["hit_sum"] += float(b["hit_sum"])
@@ -365,18 +371,41 @@ def _render_accuracy(daily_rows, df):
         return
 
     view_df = view_df.sort_values("date").copy()
-    weights = view_df["races"].astype(float)
+    has_full = bool(view_df["full_win_log_loss"].notna().any())
+    model_label = st.radio(
+        "評価モデル",
+        ["blind（締切前・実運用）", "full（展示・風波あり）"],
+        horizontal=True,
+    )
+    is_full = model_label.startswith("full")
+    if is_full and not has_full:
+        st.info("full モデルの評価データがありません。uv run python -m zeebra daily を実行してください。")
+        return
+
+    if is_full:
+        eval_df = view_df[view_df["full_win_log_loss"].notna()].copy()
+        eval_rows = [r for r in view_rows if (r.get("full") or {}).get("win_log_loss") is not None]
+        ll_col, hit_col = "full_win_log_loss", "full_win_hit_rate"
+        brier_col, order_ll_col = "full_win_brier", "full_order_log_loss"
+        cal_key, model_name = "full", "full"
+    else:
+        eval_df, eval_rows = view_df.copy(), view_rows
+        ll_col, hit_col = "win_log_loss", "win_hit_rate"
+        brier_col, order_ll_col = "win_brier", "order_log_loss"
+        cal_key, model_name = None, "blind"
+
+    weights = eval_df["races"].astype(float)
     total_races = int(weights.sum())
     if total_races == 0:
         st.warning("選択した期間に評価対象レースがありません。")
         return
 
-    w_ll = float(np.average(view_df["win_log_loss"], weights=weights))
-    w_base = float(np.average(view_df["baseline_log_loss"], weights=weights))
-    w_hit = float(np.average(view_df["win_hit_rate"], weights=weights))
-    w_lane1 = float(np.average(view_df["lane1_hit_rate"], weights=weights))
-    w_brier = float(np.average(view_df["win_brier"], weights=weights))
-    w_order_ll = float(np.average(view_df["order_log_loss"], weights=weights))
+    w_ll = float(np.average(eval_df[ll_col], weights=weights))
+    w_base = float(np.average(eval_df["baseline_log_loss"], weights=weights))
+    w_hit = float(np.average(eval_df[hit_col], weights=weights))
+    w_lane1 = float(np.average(eval_df["lane1_hit_rate"], weights=weights))
+    w_brier = float(np.average(eval_df[brier_col], weights=weights))
+    w_order_ll = float(np.average(eval_df[order_ll_col], weights=weights))
 
     c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("対象レース", f"{total_races:,}")
@@ -385,21 +414,39 @@ def _render_accuracy(daily_rows, df):
     c4.metric("Brier score", f"{w_brier:.4f}")
     c5.metric("3連単 log-loss", f"{w_order_ll:.4f}")
 
-    view_df["ll_ma"] = _weighted_rolling_mean(view_df, "win_log_loss", window).to_numpy()
-    view_df["base_ma"] = _weighted_rolling_mean(view_df, "baseline_log_loss", window).to_numpy()
-    view_df["hit_ma"] = _weighted_rolling_mean(view_df, "win_hit_rate", window).to_numpy()
-    view_df["lane1_ma"] = _weighted_rolling_mean(view_df, "lane1_hit_rate", window).to_numpy()
+    if is_full and eval_df["win_log_loss"].notna().all():
+        w_blind_ll = float(np.average(eval_df["win_log_loss"], weights=weights))
+        w_blind_hit = float(np.average(eval_df["win_hit_rate"], weights=weights))
+        st.caption(
+            f"vs blind（同期間 {len(eval_df)}日 / {total_races:,}R）: "
+            f"1着 log-loss {w_ll - w_blind_ll:+.4f}（blind {w_blind_ll:.4f}） / "
+            f"1着的中率 {(w_hit - w_blind_hit) * 100:+.1f}pt（blind {w_blind_hit:.1%}）"
+        )
+
+    eval_df["ll_ma"] = _weighted_rolling_mean(eval_df, ll_col, window).to_numpy()
+    eval_df["base_ma"] = _weighted_rolling_mean(eval_df, "baseline_log_loss", window).to_numpy()
+    eval_df["hit_ma"] = _weighted_rolling_mean(eval_df, hit_col, window).to_numpy()
+    eval_df["lane1_ma"] = _weighted_rolling_mean(eval_df, "lane1_hit_rate", window).to_numpy()
 
     st.subheader(f"1着 log-loss 推移（{window}日移動平均）")
-    ll_long = view_df.melt(
+    ll_cols = [ll_col, "ll_ma", "base_ma"]
+    ll_labels = {
+        ll_col: f"日次 {model_name}",
+        "ll_ma": f"{window}日平均 {model_name}",
+        "base_ma": f"{window}日平均 艇番基準",
+    }
+    if not is_full and has_full:
+        eval_df["full_ll_ma"] = _weighted_rolling_mean(eval_df, "full_win_log_loss", window).to_numpy()
+        ll_cols.append("full_ll_ma")
+        ll_labels["full_ll_ma"] = f"{window}日平均 full"
+    ll_long = eval_df.melt(
         id_vars="date",
-        value_vars=["win_log_loss", "ll_ma", "base_ma"],
+        value_vars=ll_cols,
         var_name="系列",
         value_name="log_loss",
-    )
-    ll_long["系列"] = ll_long["系列"].map(
-        {"win_log_loss": "日次 モデル", "ll_ma": f"{window}日平均 モデル", "base_ma": f"{window}日平均 艇番基準"}
-    )
+    ).dropna(subset=["log_loss"])
+    ll_long["系列"] = ll_long["系列"].map(ll_labels)
+    daily_series = f"日次 {model_name}"
     chart_ll = (
         alt.Chart(ll_long)
         .mark_line(point=False)
@@ -407,7 +454,7 @@ def _render_accuracy(daily_rows, df):
             x=alt.X("date:T", title="日付"),
             y=alt.Y("log_loss:Q", title="log-loss（低いほど良い）", scale=alt.Scale(zero=False)),
             color=alt.Color("系列:N", title=""),
-            strokeDash=alt.condition(alt.datum.系列 == "日次 モデル", alt.value([2, 2]), alt.value([0])),
+            strokeDash=alt.condition(alt.datum.系列 == daily_series, alt.value([2, 2]), alt.value([0])),
             tooltip=[alt.Tooltip("date:T", title="日付"), "系列:N", alt.Tooltip("log_loss:Q", format=".4f")],
         )
         .properties(height=280)
@@ -415,15 +462,19 @@ def _render_accuracy(daily_rows, df):
     st.altair_chart(chart_ll, width="stretch")
 
     st.subheader(f"1着的中率 推移（{window}日移動平均）")
-    hit_long = view_df.melt(
+    hit_cols = ["hit_ma", "lane1_ma"]
+    hit_labels = {"hit_ma": f"{window}日平均 {model_name}", "lane1_ma": f"{window}日平均 1号艇固定"}
+    if not is_full and has_full:
+        eval_df["full_hit_ma"] = _weighted_rolling_mean(eval_df, "full_win_hit_rate", window).to_numpy()
+        hit_cols.append("full_hit_ma")
+        hit_labels["full_hit_ma"] = f"{window}日平均 full"
+    hit_long = eval_df.melt(
         id_vars="date",
-        value_vars=["hit_ma", "lane1_ma"],
+        value_vars=hit_cols,
         var_name="系列",
         value_name="hit_rate",
-    )
-    hit_long["系列"] = hit_long["系列"].map(
-        {"hit_ma": f"{window}日平均 モデル", "lane1_ma": f"{window}日平均 1号艇固定"}
-    )
+    ).dropna(subset=["hit_rate"])
+    hit_long["系列"] = hit_long["系列"].map(hit_labels)
     chart_hit = (
         alt.Chart(hit_long)
         .mark_line(point=True)
@@ -438,7 +489,7 @@ def _render_accuracy(daily_rows, df):
     st.altair_chart(chart_hit, width="stretch")
 
     st.subheader("本命の予測確率 vs 実際的中率（キャリブレーション）")
-    cal = _aggregate_calibration(view_rows)
+    cal = _aggregate_calibration(eval_rows, key=cal_key)
     if not cal.empty:
         col1, col2 = st.columns([2, 1])
         diag = pd.DataFrame({"x": [0.0, 1.0], "y": [0.0, 1.0]})
@@ -590,27 +641,19 @@ def _render_ops(data_dir, status, df):
 
     if not df.empty:
         st.subheader("日次メトリクス一覧")
-        show = (
-            df[
-                [
-                    "day",
-                    "races",
-                    "odds_races",
-                    "live_races",
-                    "win_log_loss",
-                    "baseline_log_loss",
-                    "win_hit_rate",
-                    "ev_cost",
-                    "ev_back",
-                    "ev_profit",
-                ]
-            ]
-            .sort_values("day", ascending=False)
-            .copy()
-        )
-        show["day"] = show["day"].map(format_day)
-        show["win_hit_rate"] = show["win_hit_rate"].map(lambda v: f"{v:.1%}" if pd.notna(v) else "-")
-        show.columns = [
+        cols = [
+            "day",
+            "races",
+            "odds_races",
+            "live_races",
+            "win_log_loss",
+            "baseline_log_loss",
+            "win_hit_rate",
+            "ev_cost",
+            "ev_back",
+            "ev_profit",
+        ]
+        headers = [
             "日",
             "成績R",
             "オッズR",
@@ -622,6 +665,14 @@ def _render_ops(data_dir, status, df):
             "EV払戻",
             "EV収支",
         ]
+        if df["full_win_log_loss"].notna().any():
+            idx = cols.index("baseline_log_loss")
+            cols.insert(idx, "full_win_log_loss")
+            headers.insert(idx, "full LL")
+        show = df[cols].sort_values("day", ascending=False).copy()
+        show["day"] = show["day"].map(format_day)
+        show["win_hit_rate"] = show["win_hit_rate"].map(lambda v: f"{v:.1%}" if pd.notna(v) else "-")
+        show.columns = headers
         st.dataframe(show, hide_index=True, width="stretch")
 
 

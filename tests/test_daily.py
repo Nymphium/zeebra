@@ -126,12 +126,16 @@ def test_update_daily_metricsは増分更新し_後から予測が足された�
         fit_calls.append(len(train))
         return FixedModel([0.5, 0.2, 0.1, 0.1, 0.05, 0.05])
 
+    def fit_full_model(train):
+        return FixedModel([0.5, 0.2, 0.1, 0.1, 0.05, 0.05])
+
     now = datetime(2026, 12, 30, 7, 30, tzinfo=JST)
     status1 = update_daily_metrics(
         data_dir=tmp_path,
         lookback_days=2,
         min_train_days=2,
         fit_model=fit_model,
+        fit_full_model=fit_full_model,
         now=now,
         races=races,
     )
@@ -144,6 +148,7 @@ def test_update_daily_metricsは増分更新し_後から予測が足された�
         lookback_days=2,
         min_train_days=2,
         fit_model=fit_model,
+        fit_full_model=fit_full_model,
         now=now,
         races=races,
     )
@@ -168,6 +173,7 @@ def test_update_daily_metricsは増分更新し_後から予測が足された�
         lookback_days=2,
         min_train_days=2,
         fit_model=fit_model,
+        fit_full_model=fit_full_model,
         now=now,
         races=races,
     )
@@ -216,12 +222,16 @@ def test_成績にない中止レースのオッズや予測があっても毎�
         fit_calls.append(len(train))
         return FixedModel([0.5, 0.2, 0.1, 0.1, 0.05, 0.05])
 
+    def fit_full_model(train):
+        return FixedModel([0.5, 0.2, 0.1, 0.1, 0.05, 0.05])
+
     now = datetime(2026, 12, 30, 7, 30, tzinfo=JST)
     status1 = update_daily_metrics(
         data_dir=tmp_path,
         lookback_days=2,
         min_train_days=2,
         fit_model=fit_model,
+        fit_full_model=fit_full_model,
         now=now,
         races=races,
     )
@@ -231,6 +241,7 @@ def test_成績にない中止レースのオッズや予測があっても毎�
         lookback_days=2,
         min_train_days=2,
         fit_model=fit_model,
+        fit_full_model=fit_full_model,
         now=now,
         races=races,
     )
@@ -262,6 +273,111 @@ def test_load_jsonlとload_predictionsはdict以外のJSON行を読み飛ばす(
         encoding="utf-8",
     )
     assert list(load_predictions(pred_dir)) == [("261229", 24, 1)]
+
+
+def test_evaluate_dayはフルモデルの指標をblindやEVと独立して記録する():
+    blind_model = FixedModel([0.5, 0.2, 0.09, 0.09, 0.06, 0.06])
+    full_model = FixedModel([0.1, 0.6, 0.1, 0.1, 0.05, 0.05])
+    day_races = [
+        _race("261229", no=1, order=(2, 1, 3), payouts={"単勝": {(1,): 300, (2,): 400}}),
+        _race("261229", no=2, order=(2, 1, 3), payouts={"単勝": {(2,): 400}}),
+    ]
+    prior = np.array([0.5, 0.15, 0.1, 0.1, 0.08, 0.07])
+    odds_map = {("261229", 24, 1): {"単勝": {"1": 3.0, "2": 4.0}}}
+    predictions = {
+        ("261229", 24, 1): {
+            "win_probs": [0.6, 0.1, 0.1, 0.1, 0.05, 0.05],
+            "picks": [{"kind": "単勝", "ticket": "1", "yen": 100, "prob": 0.6, "odds": 3.0, "ev": 1.8}],
+        }
+    }
+
+    metric_blind_only, picks_blind_only = evaluate_day("261229", blind_model, day_races, prior, odds_map, predictions)
+    assert "full" not in metric_blind_only
+
+    metric, picks = evaluate_day("261229", blind_model, day_races, prior, odds_map, predictions, full_model=full_model)
+    assert picks == picks_blind_only
+    for key, value in metric_blind_only.items():
+        assert metric[key] == value
+
+    full = metric["full"]
+    assert set(full) == {"win_hit_rate", "win_log_loss", "win_brier", "order_log_loss", "calibration"}
+    assert metric["win_hit_rate"] == pytest.approx(0.0)
+    assert full["win_hit_rate"] == pytest.approx(1.0)
+    assert full["win_log_loss"] == pytest.approx(round(float(-np.log(0.6)), 6))
+    full_probs = full_model.win(day_races)
+    first = np.array([1, 1])
+    assert full["win_brier"] == pytest.approx(round(brier_score(full_probs, first), 6))
+    assert full["calibration"] == calibration_bins(full_probs, first)
+    assert full["order_log_loss"] < metric["order_log_loss"]
+
+
+def test_update_daily_metricsはfull未記録の既存行を補完し_補完後はスキップする(tmp_path, capsys):
+    base_races, _ = simulate(15, 1.0, 1.0)
+    days = ["261225", "261226", "261227", "261228", "261229"]
+    races = [replace(r, day=days[i % len(days)], venue=24, no=i + 1) for i, r in enumerate(base_races)]
+    blind_calls, full_calls = [], []
+
+    def fit_blind(train):
+        blind_calls.append(len(train))
+        return FixedModel([0.5, 0.2, 0.1, 0.1, 0.05, 0.05])
+
+    def fit_full_stub(train):
+        full_calls.append(len(train))
+        return FixedModel([0.6, 0.15, 0.1, 0.05, 0.05, 0.05])
+
+    now = datetime(2026, 12, 30, 7, 30, tzinfo=JST)
+    # 先に full なしの既存キャッシュを作る（261227〜261229）
+    status_old = update_daily_metrics(
+        data_dir=tmp_path,
+        lookback_days=3,
+        min_train_days=2,
+        fit_model=fit_blind,
+        fit_full_model=None,
+        now=now,
+        races=races,
+    )
+    assert status_old["updated_days"] == ["261227", "261228", "261229"]
+    assert full_calls == []
+    daily_old = {row["day"]: row for row in load_jsonl(tmp_path / "metrics/daily.jsonl")}
+    assert all("full" not in row for row in daily_old.values())
+    capsys.readouterr()
+
+    # lookback_days=1 でも full が欠けた既存行（261227, 261228 含む）を自動で再評価する
+    status_backfill = update_daily_metrics(
+        data_dir=tmp_path,
+        lookback_days=1,
+        min_train_days=2,
+        fit_model=fit_blind,
+        fit_full_model=fit_full_stub,
+        now=now,
+        races=races,
+    )
+    assert status_backfill["updated_days"] == ["261227", "261228", "261229"]
+    assert len(full_calls) == 3
+    out = capsys.readouterr().out
+    assert "full_ll=" in out
+    daily_new = {row["day"]: row for row in load_jsonl(tmp_path / "metrics/daily.jsonl")}
+    for day in ("261227", "261228", "261229"):
+        assert set(daily_new[day]["full"]) == {
+            "win_hit_rate",
+            "win_log_loss",
+            "win_brier",
+            "order_log_loss",
+            "calibration",
+        }
+
+    # full が埋まった後は再評価しない
+    status_again = update_daily_metrics(
+        data_dir=tmp_path,
+        lookback_days=1,
+        min_train_days=2,
+        fit_model=fit_blind,
+        fit_full_model=fit_full_stub,
+        now=now,
+        races=races,
+    )
+    assert status_again["updated_days"] == []
+    assert len(full_calls) == 3
 
 
 def test_学習に必要な日数が足りないときは理由を1行出力して終了する(tmp_path, capsys):

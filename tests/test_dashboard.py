@@ -15,7 +15,7 @@ from zeebra.schedule import JST
 APP_PATH = str(Path(__file__).resolve().parent.parent / "zeebra/dashboard.py")
 
 
-def _sample_daily_row(*, live_bets=5, ev_bets=5):
+def _sample_daily_row(*, day="261229", races=150, live_bets=5, ev_bets=5, full=None):
     live_summary = (
         {"bets": 5, "hits": 2, "cost": 500, "back": 620, "roi": 1.24, "margin": 1.42}
         if live_bets
@@ -26,9 +26,9 @@ def _sample_daily_row(*, live_bets=5, ev_bets=5):
         if ev_bets
         else {"bets": 0, "hits": 0, "cost": 0, "back": 0, "roi": 0.0, "margin": 0.0}
     )
-    return {
-        "day": "261229",
-        "races": 150,
+    row = {
+        "day": day,
+        "races": races,
         "win_hit_rate": 0.56,
         "lane1_hit_rate": 0.53,
         "win_log_loss": 1.15,
@@ -62,6 +62,22 @@ def _sample_daily_row(*, live_bets=5, ev_bets=5):
                 "back": live_summary["back"],
             }
         },
+    }
+    if full is not None:
+        row["full"] = full
+    return row
+
+
+def _sample_full_metrics():
+    return {
+        "win_hit_rate": 0.61,
+        "win_log_loss": 1.08,
+        "win_brier": 0.54,
+        "order_log_loss": 3.28,
+        "calibration": [
+            {"lo": 0.5, "hi": 0.6, "n": 40, "prob_sum": 22.0, "hit_sum": 24.0},
+            {"lo": 0.6, "hi": 0.7, "n": 60, "prob_sum": 39.0, "hit_sum": 38.0},
+        ],
     }
 
 
@@ -255,7 +271,73 @@ def test_ライブ買い目がなくEV買い目があるときは日次再学習
     monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
     at = AppTest.from_file(APP_PATH).run(timeout=15)
     assert not at.exception
-    assert at.radio[0].value.startswith("日次再学習検証")
+    radios = {r.label: r for r in at.radio}
+    assert radios["検証ソース"].value.startswith("日次再学習検証")
+
+
+def test_fullモデルありと混在行でラジオ切替と日次一覧fullLL列を描画する(tmp_path, monkeypatch):
+    metrics_dir = tmp_path / "metrics"
+    rows = [
+        _sample_daily_row(day="261228", races=100, live_bets=0, ev_bets=0, full=None),
+        _sample_daily_row(day="261229", races=150, live_bets=0, ev_bets=0, full=_sample_full_metrics()),
+    ]
+    _write_jsonl(metrics_dir / "daily.jsonl", rows)
+    monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
+    at = AppTest.from_file(APP_PATH).run(timeout=15)
+    assert not at.exception
+
+    # 既定は blind: 全2日 (250R) が対象、Tab 4 に full LL 列が出る
+    metrics_by_label = {m.label: m for m in at.metric}
+    assert metrics_by_label["対象レース"].value == "250"
+    assert metrics_by_label["1着 log-loss"].value == "1.1500"
+    assert metrics_by_label["1着的中率"].value == "56.0%"
+    ops_tables = [d.value for d in at.dataframe if "1着的中率" in d.value.columns]
+    assert ops_tables and "full LL" in ops_tables[0].columns
+    assert ops_tables[0]["full LL"].iloc[0] == pytest.approx(1.08)
+    assert pd.isna(ops_tables[0]["full LL"].iloc[1])
+
+    # full に切り替えると full を持つ日 (150R) のみに絞られ、full KPI と blind 差が表示される
+    model_radio = next(r for r in at.radio if r.label == "評価モデル")
+    model_radio.set_value("full（展示・風波あり）").run(timeout=15)
+    assert not at.exception
+    metrics_by_label = {m.label: m for m in at.metric}
+    assert metrics_by_label["対象レース"].value == "150"
+    assert metrics_by_label["1着 log-loss"].value == "1.0800"
+    assert metrics_by_label["1着的中率"].value == "61.0%"
+    assert metrics_by_label["Brier score"].value == "0.5400"
+    assert metrics_by_label["3連単 log-loss"].value == "3.2800"
+    assert any("vs blind" in c.value and "-0.0700" in c.value for c in at.caption)
+
+
+def test_fullモデル未記録のときにfullを選ぶと案内を表示しfullLL列を出さない(tmp_path, monkeypatch):
+    metrics_dir = tmp_path / "metrics"
+    _write_jsonl(metrics_dir / "daily.jsonl", [_sample_daily_row(live_bets=0, ev_bets=0, full=None)])
+    monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
+    at = AppTest.from_file(APP_PATH).run(timeout=15)
+    assert not at.exception
+
+    ops_tables = [d.value for d in at.dataframe if "1着的中率" in d.value.columns]
+    assert ops_tables and "full LL" not in ops_tables[0].columns
+
+    model_radio = next(r for r in at.radio if r.label == "評価モデル")
+    model_radio.set_value("full（展示・風波あり）").run(timeout=15)
+    assert not at.exception
+    assert any("full モデルの評価データがありません" in i.value for i in at.info)
+
+
+def test_キャリブレーション集計はkeyでblindとfullを切り替えられる():
+    from zeebra.dashboard import _aggregate_calibration
+
+    rows = [
+        _sample_daily_row(day="261227", full=None),
+        _sample_daily_row(day="261228", full=_sample_full_metrics()),
+        _sample_daily_row(day="261229", full=_sample_full_metrics()),
+    ]
+    blind_cal = _aggregate_calibration(rows)
+    full_cal = _aggregate_calibration(rows, key="full")
+    assert blind_cal.loc[blind_cal["帯"] == "50〜60%", "件数"].iloc[0] == 150
+    assert full_cal.loc[full_cal["帯"] == "50〜60%", "件数"].iloc[0] == 80
+    assert full_cal.loc[full_cal["帯"] == "50〜60%", "実際的中率"].iloc[0] == pytest.approx(0.6)
 
 
 def test_レース数重み付き移動平均は日付間隔とレース数を反映する():

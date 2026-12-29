@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from zeebra.ev import load_odds, summarize
-from zeebra.model import log_loss
+from zeebra.model import fit, log_loss
 from zeebra.notify import KINDS, fit_notifier, race_picks
 from zeebra.predictions import load_predictions
 from zeebra.races import load
@@ -200,13 +200,29 @@ def _tally_by_kind(pick_rows):
     return by_kind
 
 
-def evaluate_day(day, model, day_races, lane_prior, odds_map=None, predictions=None):
+def fit_full(train):
+    """展示タイム・風・波を含めたフルモデルを、train（対象日より前のレース）で学習する。"""
+    return fit(train, 100, blind=False)
+
+
+def _ml_metrics(model, day_races, first):
+    win = model.win(day_races)
+    orders = model.orders(day_races)
+    return {
+        "win_hit_rate": round(float(np.mean(win.argmax(axis=1) == first)), 6),
+        "win_log_loss": round(float(log_loss(win, first)), 6),
+        "win_brier": round(float(brier_score(win, first)), 6),
+        "order_log_loss": round(float(_order_log_loss(orders, day_races)), 6),
+        "calibration": calibration_bins(win, first),
+    }
+
+
+def evaluate_day(day, model, day_races, lane_prior, odds_map=None, predictions=None, full_model=None):
     """1日分の ML 精度・オッズ EV 検証・保存済みライブ予測の精度と精算結果を計算する。"""
     odds_map = odds_map or {}
     predictions = predictions or {}
     first = np.array([r.order[0] - 1 for r in day_races])
-    win = model.win(day_races)
-    orders = model.orders(day_races)
+    blind_metrics = _ml_metrics(model, day_races, first)
     clipped_prior = np.clip(lane_prior, 1e-12, 1.0)
 
     ev_rows, ev_picks, odds_races = [], [], 0
@@ -248,13 +264,13 @@ def evaluate_day(day, model, day_races, lane_prior, odds_map=None, predictions=N
     metric = {
         "day": day,
         "races": len(day_races),
-        "win_hit_rate": round(float(np.mean(win.argmax(axis=1) == first)), 6),
+        "win_hit_rate": blind_metrics["win_hit_rate"],
         "lane1_hit_rate": round(float(np.mean(first == 0)), 6),
-        "win_log_loss": round(float(log_loss(win, first)), 6),
+        "win_log_loss": blind_metrics["win_log_loss"],
         "baseline_log_loss": round(float(-np.log(clipped_prior[first]).mean()), 6),
-        "win_brier": round(brier_score(win, first), 6),
-        "order_log_loss": round(_order_log_loss(orders, day_races), 6),
-        "calibration": calibration_bins(win, first),
+        "win_brier": blind_metrics["win_brier"],
+        "order_log_loss": blind_metrics["order_log_loss"],
+        "calibration": blind_metrics["calibration"],
         "odds_races": odds_races,
         "ev": ev_summary,
         "ev_by_kind": _tally_by_kind(ev_picks),
@@ -265,10 +281,22 @@ def evaluate_day(day, model, day_races, lane_prior, odds_map=None, predictions=N
         "live": live_summary,
         "live_by_kind": _tally_by_kind(live_picks),
     }
+    if full_model is not None:
+        metric["full"] = _ml_metrics(full_model, day_races, first)
     return metric, ev_picks + live_picks
 
 
-def _target_days(all_days, by_day, existing, lookback_days, min_train_days, odds_map, predictions, force):
+def _target_days(
+    all_days,
+    by_day,
+    existing,
+    lookback_days,
+    min_train_days,
+    odds_map,
+    predictions,
+    force,
+    require_full=False,
+):
     if len(all_days) <= min_train_days:
         return []
     eligible = all_days[min_train_days:]
@@ -286,8 +314,12 @@ def _target_days(all_days, by_day, existing, lookback_days, min_train_days, odds
             if day in recent or odds_count > 0 or pred_count > 0:
                 targets.append(day)
             continue
-        # オッズ記録やライブ予測が後から増えた日は再計算する
-        if prev.get("odds_races", 0) != odds_count or prev.get("live_races", 0) != pred_count:
+        # オッズ記録やライブ予測が後から増えた日、フルモデル未評価の日は再計算する
+        if (
+            prev.get("odds_races", 0) != odds_count
+            or prev.get("live_races", 0) != pred_count
+            or (require_full and not prev.get("full"))
+        ):
             targets.append(day)
     return targets
 
@@ -298,6 +330,7 @@ def update_daily_metrics(
     min_train_days=30,
     force=False,
     fit_model=fit_notifier,
+    fit_full_model=fit_full,
     now=None,
     races=None,
     fetch_result=None,
@@ -324,7 +357,15 @@ def update_daily_metrics(
     if len(all_days) <= min_train_days:
         print(f"skip evaluation: need >{min_train_days} result days (have {len(all_days)})", flush=True)
     targets = _target_days(
-        all_days, by_day, existing_metrics, lookback_days, min_train_days, odds_map, predictions, force
+        all_days,
+        by_day,
+        existing_metrics,
+        lookback_days,
+        min_train_days,
+        odds_map,
+        predictions,
+        force,
+        require_full=fit_full_model is not None,
     )
     updated_picks_by_day = {}
     stamp = (now or datetime.now(JST)).isoformat(timespec="seconds")
@@ -335,7 +376,10 @@ def update_daily_metrics(
         first = np.array([r.order[0] - 1 for r in train])
         lane_prior = np.bincount(first, minlength=6) / len(first)
         model = fit_model(train)
-        metric, pick_rows = evaluate_day(day, model, by_day[day], lane_prior, odds_map, predictions)
+        full_model = fit_full_model(train) if fit_full_model is not None else None
+        metric, pick_rows = evaluate_day(
+            day, model, by_day[day], lane_prior, odds_map, predictions, full_model=full_model
+        )
         metric.update(
             {
                 "model_kind": "blind",
@@ -348,9 +392,10 @@ def update_daily_metrics(
         )
         existing_metrics[day] = metric
         updated_picks_by_day[day] = pick_rows
+        full_part = f" full_ll={metric['full']['win_log_loss']:.4f}" if "full" in metric else ""
         print(
             f"evaluated {day}: {metric['races']}R log_loss={metric['win_log_loss']:.4f} "
-            f"(base {metric['baseline_log_loss']:.4f}) hit={metric['win_hit_rate']:.1%} "
+            f"(base {metric['baseline_log_loss']:.4f}){full_part} hit={metric['win_hit_rate']:.1%} "
             f"odds={metric['odds_races']}R live={metric['live_races']}R",
             flush=True,
         )
