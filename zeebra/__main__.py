@@ -1,4 +1,4 @@
-"""python -m zeebra fetch 日数 / python -m zeebra backtest / python -m zeebra odds YYYYMMDD 場 レース / python -m zeebra record [YYYYMMDD] [分前]"""
+"""python -m zeebra fetch 日数 / backtest / ev / odds YYYYMMDD 場 レース / record [YYYYMMDD] [分前]"""
 
 import sys
 import time
@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from zeebra import bets
+from zeebra.ev import evaluate_ev, load_odds
 from zeebra.model import fit, log_loss
 from zeebra.odds import fetch_odds
 from zeebra.races import load
@@ -112,12 +113,39 @@ def backtest():
         print(f"| {rate:.1%} ±{margin:.1%} |")
 
 
+def ev_backtest():
+    odds_map = load_odds(DATA / "odds")
+    if not odds_map:
+        sys.exit("data/odds/ にオッズ記録がありません。先に record で記録してください。")
+    races = load(DATA)
+    odds_days = {day for day, _, _ in odds_map}
+    cutoff = min(odds_days)
+    train = [r for r in races if r.day < cutoff]
+    target = [r for r in races if (r.day, r.venue, r.no) in odds_map]
+    if not train or not target:
+        sys.exit(f"突合できるデータが不足しています（学習 {len(train)}R / 対象 {len(target)}R）。")
+    model = fit(train, 100)
+    orders = model.orders(target)
+    print(f"学習 {len(train)}レース / 評価（オッズ突合済み） {len(target)}レース")
+    print("\n| 券種 | 閾値 | 購入点数 | 的中R | 回収率 |\n|---|---|---|---|---|")
+    for kind in ("単勝", "複勝", "2連単", "2連複"):
+        probs = ticket_probs(orders, kind)
+        for threshold in (0.95, 1.0, 1.05, 1.1, 1.2):
+            r = evaluate_ev(target, probs, kind, odds_map, threshold)
+            if r["bets"]:
+                print(
+                    f"| {kind} | {threshold:.2f} | {r['bets']} | {r['hits']} | {r['roi']:.1%} ±{r['margin']:.1%} |"
+                )
+
+
 if __name__ == "__main__":
     match sys.argv[1:]:
         case ["fetch", days]:
             fetch(int(days))
         case ["backtest"]:
             backtest()
+        case ["ev"]:
+            ev_backtest()
         case ["odds", day, venue, no]:
             print(fetch_odds(day, int(venue), int(no)))
         case ["record"]:
