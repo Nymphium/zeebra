@@ -9,6 +9,8 @@
 ```sh
 uv run python -m zeebra fetch 120   # 昨日までの120日分を data/ に取得（1日あたり約20秒）
 uv run python -m zeebra backtest    # 学習と、買い方の比較
+uv run python -m zeebra odds 20261229 24 1  # 1レース分の単勝・複勝・2連単・2連複オッズを data/odds/ に追記
+uv run python -m zeebra record      # 当日の番組表の締切5分前にオッズを自動記録（data/odds/YYYYMMDD.jsonl）
 uv run pytest
 ```
 

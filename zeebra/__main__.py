@@ -1,9 +1,9 @@
-"""python -m zeebra fetch 日数 / python -m zeebra backtest / python -m zeebra odds YYYYMMDD 場番号 レース番号"""
+"""python -m zeebra fetch 日数 / python -m zeebra backtest / python -m zeebra odds YYYYMMDD 場 レース / python -m zeebra record [YYYYMMDD] [分前]"""
 
 import sys
 import time
 import urllib.request
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +12,7 @@ from zeebra import bets
 from zeebra.model import fit, log_loss
 from zeebra.odds import fetch_odds
 from zeebra.races import load
+from zeebra.schedule import JST, load_program, parse_schedule, run_schedule
 from zeebra.tickets import TICKETS, ticket_probs
 
 DATA = Path("data")
@@ -119,5 +120,12 @@ if __name__ == "__main__":
             backtest()
         case ["odds", day, venue, no]:
             print(fetch_odds(day, int(venue), int(no)))
+        case ["record"]:
+            day = datetime.now(JST).strftime("%Y%m%d")
+            run_schedule(parse_schedule(load_program(day, DATA), day), DATA / "odds")
+        case ["record", day]:
+            run_schedule(parse_schedule(load_program(day, DATA), day), DATA / "odds")
+        case ["record", day, lead]:
+            run_schedule(parse_schedule(load_program(day, DATA), day), DATA / "odds", lead_minutes=int(lead))
         case _:
             sys.exit(__doc__)
