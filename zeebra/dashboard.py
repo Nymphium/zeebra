@@ -546,7 +546,10 @@ def _render_today(data_dir, status):
                         st.caption(f"{v_recorded}/0 R")
                     weather_text = _format_weather(weather_by_venue.get(venue))
                     if weather_text:
-                        st.caption(weather_text) if v_all_finished else st.markdown(weather_text)
+                        if v_all_finished:
+                            st.caption(weather_text)
+                        else:
+                            st.markdown(weather_text)
                     else:
                         st.caption("天候: 取得不可")
 

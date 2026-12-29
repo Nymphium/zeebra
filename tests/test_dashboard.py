@@ -458,6 +458,8 @@ def test_本日の開催場とこれからのレースと天候とレース名�
     assert any("年末感謝競走" in m for m in markdowns)
     assert any(f"{d1.strftime('%H:%M')} 〜 {d2.strftime('%H:%M')} / 1/2 R" in c for c in captions)
     assert any("天候: 取得不可" in c for c in captions)
+    assert not at.help
+    assert all("DeltaGenerator" not in text for text in markdowns + captions + [t.value for t in at.text])
 
     race_elements = [d for d in at.dataframe if "注目EV" in d.value.columns]
     assert race_elements
@@ -723,14 +725,38 @@ def test_当日レース一覧は終了を下に並べてフィルタと終了�
     ]
 
     monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("ZEEBRA_DISABLE_WEATHER", raising=False)
     monkeypatch.setattr("zeebra.races._extract", lambda _path: "dummy-program")
     monkeypatch.setattr("zeebra.venue_info.parse_meetings", lambda _text, _day: (meetings, race_details))
+    monkeypatch.setattr(
+        "zeebra.venue_info.fetch_weather",
+        lambda venues: (
+            {
+                22: {
+                    "temp_c": 12.0,
+                    "weather_code": 0,
+                    "icon": "☀️",
+                    "label": "快晴",
+                    "wind_ms": 2.0,
+                    "wind_dir": "北",
+                }
+            }
+            if 22 in venues
+            else {}
+        ),
+    )
 
     at = AppTest.from_file(APP_PATH).run(timeout=15)
     assert not at.exception
 
     # 全終了の開催場はミュートされたキャプション表示になる
     assert any("22 福岡（福岡県） / 第1日（全レース終了）" in c.value for c in at.caption)
+    assert any("☀️ 快晴  12.0℃  風 北 2.0m/s" in c.value for c in at.caption)
+    assert not at.help
+    assert all(
+        "DeltaGenerator" not in text
+        for text in [m.value for m in at.markdown] + [c.value for c in at.caption] + [t.value for t in at.text]
+    )
 
     race_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
     assert list(race_el.proto.selection_mode) == [race_el.proto.SelectionMode.SINGLE_ROW]
