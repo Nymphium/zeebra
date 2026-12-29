@@ -251,6 +251,196 @@ def _pick_margin(picks_df):
     return float(1.96 * np.sqrt(((grouped["back"] - roi * grouped["cost"]) ** 2).sum()) / total_cost)
 
 
+_MAX_DT = datetime.max.replace(tzinfo=JST)
+_STYLE_FINISHED = "color: #888888; background-color: rgba(128, 128, 128, 0.12)"
+_STYLE_HOT_SUPER = "background-color: rgba(255, 140, 0, 0.25); font-weight: 600"
+_STYLE_HOT = "background-color: rgba(255, 193, 7, 0.18); font-weight: 600"
+
+
+def _parse_page_deadline(day, page_deadline):
+    if not page_deadline or not isinstance(page_deadline, str):
+        return None
+    day_str = f"20{day}" if len(str(day)) == 6 else str(day)
+    try:
+        return datetime.strptime(f"{day_str}{page_deadline.strip()}", "%Y%m%d%H:%M").replace(tzinfo=JST)
+    except ValueError:
+        return None
+
+
+def _parse_iso_dt(value):
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=JST)
+    except ValueError:
+        return None
+
+
+def _build_today_race_rows(race_details, meetings, odds_today, preds_today, now):
+    """当日の全レース（番組表 + 番組表外の記録済み分）を統合し、予定を先・終了を下に時系列ソートして返す。"""
+    today = now.strftime("%Y%m%d")
+    detail_by_key = {(int(r.venue), int(r.no)): r for r in race_details}
+    odds_by_key = {(int(v), int(n)): row for (_, v, n), row in odds_today.items()}
+    preds_by_key = {(int(v), int(n)): row for (_, v, n), row in preds_today.items()}
+
+    rows = []
+    for venue, no in set(detail_by_key) | set(odds_by_key) | set(preds_by_key):
+        detail = detail_by_key.get((venue, no))
+        odds_row = odds_by_key.get((venue, no))
+        pred_row = preds_by_key.get((venue, no))
+
+        day_str = (
+            (detail.day if detail and detail.day else None)
+            or (pred_row.get("day") if pred_row else None)
+            or (odds_row.get("day") if odds_row else None)
+            or today
+        )
+        page_dt = _parse_page_deadline(day_str, pred_row.get("page_deadline") if pred_row else None)
+        if page_dt is None and odds_row:
+            page_dt = _parse_page_deadline(day_str, odds_row.get("page_deadline"))
+
+        scheduled_dt = (
+            detail.deadline
+            if detail is not None
+            else _parse_iso_dt(pred_row.get("scheduled_deadline") if pred_row else None)
+            or _parse_iso_dt(odds_row.get("scheduled_deadline") if odds_row else None)
+        )
+        effective_deadline = (
+            page_dt
+            or scheduled_dt
+            or _parse_iso_dt(pred_row.get("captured_at") if pred_row else None)
+            or _parse_iso_dt(odds_row.get("captured_at") if odds_row else None)
+        )
+        deadline_str = effective_deadline.strftime("%H:%M") if effective_deadline is not None else "-"
+
+        recorded = (venue, no) in odds_by_key or (venue, no) in preds_by_key
+        finished = effective_deadline is not None and effective_deadline <= now
+
+        picks = list(pred_row.get("picks") or []) if pred_row else []
+        max_ev = max((float(p["ev"]) for p in picks), default=None)
+        if max_ev is not None and max_ev >= 1.20:
+            hot_level = "super"
+        elif picks:
+            hot_level = "hot"
+        else:
+            hot_level = ""
+
+        raw_probs = pred_row.get("win_probs") if pred_row else None
+        win_probs = [float(p) for p in raw_probs] if isinstance(raw_probs, list) and len(raw_probs) == 6 else None
+        notified = bool(pred_row.get("notified")) if pred_row else False
+
+        status_label = "終了" if finished else ("記録済" if recorded else "予定")
+        if picks and max_ev is not None:
+            flame = "🔥🔥" if hot_level == "super" else "🔥"
+            ev_label = f"{flame} {max_ev:.2f} ({len(picks)}点)"
+        else:
+            ev_label = "-"
+
+        meeting = meetings.get(venue)
+        rows.append(
+            {
+                "venue": venue,
+                "no": no,
+                "deadline": effective_deadline,
+                "deadline_str": deadline_str,
+                "meeting_title": meeting.title if meeting else "",
+                "race_title": detail.title if detail and detail.title else "",
+                "recorded": recorded,
+                "finished": finished,
+                "picks": picks,
+                "max_ev": max_ev,
+                "hot_level": hot_level,
+                "win_probs": win_probs,
+                "notified": notified,
+                "status_label": status_label,
+                "ev_label": ev_label,
+            }
+        )
+
+    rows.sort(key=lambda r: (r["finished"], r["deadline"] or _MAX_DT, r["venue"], r["no"]))
+    return rows
+
+
+def _style_today_races(display_df, meta_df):
+    """終了レースをグレーアウトし、これからのアツいレースのみ暖色でハイライトする Styler を返す。"""
+    display_clean = display_df.reset_index(drop=True)
+    meta_clean = meta_df.reset_index(drop=True)
+
+    def _row_style(row):
+        idx = row.name
+        if idx >= len(meta_clean):
+            return [""] * len(row)
+        if bool(meta_clean.loc[idx, "finished"]):
+            css = _STYLE_FINISHED
+        else:
+            hot_level = meta_clean.loc[idx, "hot_level"]
+            if hot_level == "super":
+                css = _STYLE_HOT_SUPER
+            elif hot_level == "hot":
+                css = _STYLE_HOT
+            else:
+                css = ""
+        return [css] * len(row)
+
+    return display_clean.style.apply(_row_style, axis=1)
+
+
+def _render_race_detail(race, weather_by_venue):
+    title_part = f" {race['race_title']}" if race["race_title"] else ""
+    with st.container(border=True):
+        st.markdown(f"#### {race['deadline_str']} {venue_label(race['venue'])} {race['no']}R{title_part}")
+        meta_parts = []
+        if race["meeting_title"]:
+            meta_parts.append(race["meeting_title"])
+        weather_text = _format_weather(weather_by_venue.get(race["venue"]))
+        if weather_text:
+            meta_parts.append(weather_text)
+        meta_parts.append(f"状態: {race['status_label']}")
+        st.caption(" / ".join(meta_parts))
+
+        st.markdown("**買い方（EV候補）**")
+        picks = sorted(race["picks"], key=lambda p: -float(p["ev"]))
+        if picks:
+            detail_picks = [
+                {
+                    "券種": p["kind"],
+                    "組": p["ticket"],
+                    "金額": f"{int(p.get('yen', 100)):,}円",
+                    "的中確率": f"{float(p['prob']):.1%}",
+                    "締切前オッズ": f"{float(p['odds']):.2f}",
+                    "EV": round(float(p["ev"]), 2),
+                    "通知": "済" if race["notified"] else "-",
+                }
+                for p in picks
+            ]
+            st.dataframe(pd.DataFrame(detail_picks), hide_index=True, width="stretch")
+            total_yen = sum(int(p.get("yen", 100)) for p in picks)
+            st.caption(f"計 {total_yen:,}円（{len(picks)}点）")
+        elif race["recorded"]:
+            st.caption("通知ルール（確率10%以上・EV>1.05）を満たす買い目はありません（見送り推奨）。")
+        else:
+            st.caption("オッズ未記録（締切5分前に取得して買い目を計算します）。")
+
+        if race["win_probs"]:
+            st.markdown("**1着予測確率**")
+            prob_df = pd.DataFrame(
+                {
+                    "号艇": [f"{i}号艇" for i in range(1, 7)],
+                    "1着確率": [f"{p:.1%}" for p in race["win_probs"]],
+                    "グラフ": [round(p * 100, 1) for p in race["win_probs"]],
+                }
+            )
+            st.dataframe(
+                prob_df,
+                hide_index=True,
+                width="stretch",
+                column_config={
+                    "グラフ": st.column_config.ProgressColumn("割合", min_value=0.0, max_value=100.0, format="%.1f%%"),
+                },
+            )
+
+
 def _render_today(data_dir, status):
     now = datetime.now(JST)
     today = now.strftime("%Y%m%d")
@@ -259,17 +449,18 @@ def _render_today(data_dir, status):
     ordered_races = sorted(race_details, key=lambda r: (r.deadline, r.venue, r.no))
     odds_today, odds_total_races = _today_records(data_dir / "odds", today, required_key="odds")
     preds_today, preds_total_races = _today_records(data_dir / "predictions", today)
+    today_rows = _build_today_race_rows(race_details, meetings, odds_today, preds_today, now)
 
     if program_error:
         st.warning(program_error)
 
     total_races = len(ordered_races)
     recorded_count = len(odds_today)
-    remaining = [r for r in ordered_races if r.deadline > now and (today_short, r.venue, r.no) not in odds_today]
+    remaining = [r for r in today_rows if not r["finished"] and not r["recorded"]]
     if remaining:
         nxt = remaining[0]
-        title_part = f" {nxt.title}" if nxt.title else ""
-        next_deadline = f"{nxt.deadline.strftime('%H:%M')} ({venue_label(nxt.venue)} {nxt.no}R{title_part})"
+        title_part = f" {nxt['race_title']}" if nxt["race_title"] else ""
+        next_deadline = f"{nxt['deadline_str']} ({venue_label(nxt['venue'])} {nxt['no']}R{title_part})"
     else:
         next_deadline = "なし"
 
@@ -301,12 +492,24 @@ def _render_today(data_dir, status):
             "まだ日次評価キャッシュがありません。`uv run python -m zeebra daily` を実行すると精度・収支が表示されます。"
         )
 
-    active_venues = sorted(set(meetings) | {r.venue for r in ordered_races})
-    if active_venues:
-        weather_by_venue = _load_venue_weather(tuple(active_venues))
+    active_venues_set = set(meetings) | {r.venue for r in ordered_races}
+    weather_by_venue = _load_venue_weather(tuple(sorted(active_venues_set))) if active_venues_set else {}
+    if active_venues_set:
         races_by_venue = {}
         for r in ordered_races:
             races_by_venue.setdefault(r.venue, []).append(r)
+        rows_by_venue = {}
+        for r in today_rows:
+            rows_by_venue.setdefault(r["venue"], []).append(r)
+
+        def _venue_sort_key(venue):
+            v_rows = rows_by_venue.get(venue, [])
+            v_upcoming = [r for r in v_rows if not r["finished"]]
+            all_finished = bool(v_rows) and not v_upcoming
+            earliest = min((r["deadline"] for r in v_upcoming if r["deadline"] is not None), default=_MAX_DT)
+            return (all_finished, earliest, venue)
+
+        active_venues = sorted(active_venues_set, key=_venue_sort_key)
 
         st.subheader("本日の開催場")
         for i in range(0, len(active_venues), 3):
@@ -318,6 +521,8 @@ def _render_today(data_dir, status):
                 day_label = meeting.day_label if meeting else ""
                 meeting_title = meeting.title if meeting else ""
                 v_races = races_by_venue.get(venue, [])
+                v_rows = rows_by_venue.get(venue, [])
+                v_all_finished = bool(v_rows) and all(r["finished"] for r in v_rows)
                 v_recorded = sum(1 for r in v_races if (today_short, venue, r.no) in odds_today)
 
                 header = f"{venue_label(venue)}（{prefecture}）" if prefecture else venue_label(venue)
@@ -325,9 +530,14 @@ def _render_today(data_dir, status):
                     header = f"{header} / {day_label}"
 
                 with col, st.container(border=True):
-                    st.markdown(f"**{header}**")
-                    if meeting_title:
-                        st.markdown(meeting_title)
+                    if v_all_finished:
+                        st.caption(f"{header}（全レース終了）")
+                        if meeting_title:
+                            st.caption(meeting_title)
+                    else:
+                        st.markdown(f"**{header}**")
+                        if meeting_title:
+                            st.markdown(meeting_title)
                     if v_races:
                         first_t = v_races[0].deadline.strftime("%H:%M")
                         last_t = v_races[-1].deadline.strftime("%H:%M")
@@ -336,78 +546,90 @@ def _render_today(data_dir, status):
                         st.caption(f"{v_recorded}/0 R")
                     weather_text = _format_weather(weather_by_venue.get(venue))
                     if weather_text:
-                        st.markdown(weather_text)
+                        st.caption(weather_text) if v_all_finished else st.markdown(weather_text)
                     else:
                         st.caption("天候: 取得不可")
 
-    upcoming = [r for r in ordered_races if r.deadline > now]
-    if upcoming:
-        st.subheader("これからのレース（直近12件）")
-        upcoming_rows = [
-            {
-                "締切": r.deadline.strftime("%H:%M"),
-                "場": venue_label(r.venue),
-                "R": r.no,
-                "レース名": r.title or "-",
-                "状態": "記録済" if (today_short, r.venue, r.no) in odds_today else "予定",
-            }
-            for r in upcoming[:12]
-        ]
-        st.dataframe(pd.DataFrame(upcoming_rows), hide_index=True, width="stretch")
+    pick_entries = []
+    for row in today_rows:
+        for p in row["picks"]:
+            ev_val = float(p["ev"])
+            pick_entries.append(
+                (
+                    (row["finished"], row["deadline"] or _MAX_DT, -ev_val, row["venue"], row["no"]),
+                    {
+                        "締切": row["deadline_str"],
+                        "場": venue_label(row["venue"]),
+                        "R": row["no"],
+                        "レース名": row["race_title"] or "-",
+                        "券種": p["kind"],
+                        "組": p["ticket"],
+                        "金額": f"{int(p.get('yen', 100)):,}円",
+                        "確率": f"{float(p['prob']):.1%}",
+                        "オッズ": f"{float(p['odds']):.2f}",
+                        "EV": round(ev_val, 2),
+                        "状態": row["status_label"],
+                        "通知": "済" if row["notified"] else "-",
+                    },
+                    {"finished": row["finished"], "hot_level": "super" if ev_val >= 1.20 else "hot"},
+                )
+            )
+    pick_entries.sort(key=lambda item: item[0])
 
-    st.subheader("当日のライブ予測・EV候補")
-    if not preds_today:
-        st.caption("当日の予測ログ（data/predictions/）はまだありません。")
+    if pick_entries:
+        st.subheader("EV候補一覧")
+        pick_display_df = pd.DataFrame([item[1] for item in pick_entries])
+        pick_meta_df = pd.DataFrame([item[2] for item in pick_entries])
+        st.dataframe(_style_today_races(pick_display_df, pick_meta_df), hide_index=True, width="stretch")
+    elif preds_today:
+        st.caption("通知ルール（確率10%以上・EV>1.05）を満たすEV候補はまだ出ていません。")
+
+    st.subheader("本日のレース一覧")
+    if not today_rows:
+        st.caption("本日の番組表・予測データはまだありません。")
         return
 
-    race_titles = {(r.venue, r.no): r.title for r in ordered_races}
-    pick_rows, race_rows = [], []
-    for (_, venue, no), pred in sorted(
-        preds_today.items(), key=lambda kv: (kv[1].get("captured_at", ""), kv[0][1], kv[0][2]), reverse=True
-    ):
-        probs = pred.get("win_probs") or []
-        top_boat = int(np.argmax(probs)) + 1 if len(probs) == 6 else None
-        top_prob = max(probs) if len(probs) == 6 else None
-        deadline = pred.get("page_deadline") or (pred.get("scheduled_deadline") or "")[11:16]
-        race_title = race_titles.get((venue, no)) or "-"
-        race_rows.append(
+    f1, f2 = st.columns(2)
+    only_hot = f1.checkbox("アツいレースのみ", value=False)
+    hide_finished = f2.checkbox("終了済みを隠す", value=False)
+
+    filtered_rows = [
+        r for r in today_rows if (not only_hot or bool(r["hot_level"])) and (not hide_finished or not r["finished"])
+    ]
+    if not filtered_rows:
+        st.caption("条件に一致するレースはありません。")
+        return
+
+    display_df = pd.DataFrame(
+        [
             {
-                "取得時刻": (pred.get("captured_at") or "")[11:19],
-                "場": venue_label(venue),
-                "R": no,
-                "レース名": race_title,
-                "締切": deadline,
-                "本命": f"{top_boat}号艇" if top_boat else "-",
-                "1着予測": f"{top_prob:.1%}" if top_prob is not None else "-",
-                "候補数": len(pred.get("picks") or []),
-                "通知": "済" if pred.get("notified") else "-",
+                "締切": r["deadline_str"],
+                "場": venue_label(r["venue"]),
+                "R": r["no"],
+                "レース名": r["race_title"] or "-",
+                "状態": r["status_label"],
+                "注目EV": r["ev_label"],
             }
-        )
-        for p in pred.get("picks") or []:
-            pick_rows.append(
-                {
-                    "取得時刻": (pred.get("captured_at") or "")[11:19],
-                    "場": venue_label(venue),
-                    "R": no,
-                    "レース名": race_title,
-                    "締切": deadline,
-                    "券種": p["kind"],
-                    "組": p["ticket"],
-                    "確率": f"{p['prob']:.1%}",
-                    "オッズ": f"{p['odds']:.2f}",
-                    "EV": round(float(p["ev"]), 2),
-                    "通知": "済" if pred.get("notified") else "-",
-                }
-            )
+            for r in filtered_rows
+        ]
+    )
+    meta_df = pd.DataFrame([{"finished": r["finished"], "hot_level": r["hot_level"]} for r in filtered_rows])
+    styled = _style_today_races(display_df, meta_df)
+    event = st.dataframe(
+        styled,
+        hide_index=True,
+        width="stretch",
+        on_select="rerun",
+        selection_mode="single-row",
+        key="today_races_table",
+        height=min(560, 38 * len(display_df) + 42),
+    )
 
-    if pick_rows:
-        st.markdown("**EV候補一覧**")
-        st.dataframe(pd.DataFrame(pick_rows), hide_index=True, width="stretch")
+    selected_rows = event.selection.rows if event and getattr(event, "selection", None) else []
+    if selected_rows and 0 <= selected_rows[0] < len(filtered_rows):
+        _render_race_detail(filtered_rows[selected_rows[0]], weather_by_venue)
     else:
-        st.caption("通知ルール（確率10%以上・EV>1.05）を満たす候補はまだ出ていません。")
-
-    st.markdown("**記録済みレース（最新順）**")
-    st.dataframe(pd.DataFrame(race_rows).head(50), hide_index=True, width="stretch")
+        st.caption("レース行をクリックすると、買い方・1着確率が表示されます。")
 
 
 def _render_accuracy(daily_rows, df):

@@ -450,7 +450,7 @@ def test_本日の開催場とこれからのレースと天候とレース名�
     subheaders = [s.value for s in at.subheader]
 
     assert "本日の開催場" in subheaders
-    assert "これからのレース（直近12件）" in subheaders
+    assert "本日のレース一覧" in subheaders
     assert any("23 唐津（佐賀県） / 第2日" in m for m in markdowns)
     assert any("第67回佐賀県選手権 唐津ぴ~ぷる杯" in m for m in markdowns)
     assert any("☀️ 快晴  14.5℃  風 北西 3.2m/s" in m for m in markdowns)
@@ -459,16 +459,17 @@ def test_本日の開催場とこれからのレースと天候とレース名�
     assert any(f"{d1.strftime('%H:%M')} 〜 {d2.strftime('%H:%M')} / 1/2 R" in c for c in captions)
     assert any("天候: 取得不可" in c for c in captions)
 
-    upcoming_tables = [d.value for d in at.dataframe if "状態" in d.value.columns]
-    assert upcoming_tables and list(upcoming_tables[0].columns) == ["締切", "場", "R", "レース名", "状態"]
-    assert upcoming_tables[0]["レース名"].to_list() == ["朝1戦", "予選特賞", "一般戦"]
-    assert upcoming_tables[0]["状態"].to_list() == ["記録済", "予定", "予定"]
+    race_elements = [d for d in at.dataframe if "注目EV" in d.value.columns]
+    assert race_elements
+    race_el = race_elements[0]
+    assert list(race_el.proto.selection_mode) == [race_el.proto.SelectionMode.SINGLE_ROW]
+    assert list(race_el.value.columns) == ["締切", "場", "R", "レース名", "状態", "注目EV"]
+    assert race_el.value["レース名"].to_list() == ["朝1戦", "予選特賞", "一般戦"]
+    assert race_el.value["状態"].to_list() == ["記録済", "予定", "予定"]
+    assert race_el.value["注目EV"].to_list() == ["🔥🔥 1.22 (1点)", "-", "-"]
 
     pick_tables = [d.value for d in at.dataframe if "EV" in d.value.columns]
     assert pick_tables and pick_tables[0]["レース名"].iloc[0] == "朝1戦"
-
-    recorded_tables = [d.value for d in at.dataframe if "本命" in d.value.columns]
-    assert recorded_tables and recorded_tables[0]["レース名"].iloc[0] == "朝1戦"
 
 
 def test_実形式の番組表テキストから開催情報とレース名を読み込み天候無効時はHTTPを呼ばない(tmp_path, monkeypatch):
@@ -526,3 +527,302 @@ def test_実形式の番組表テキストから開催情報とレース名を�
 
     pick_tables = [d.value for d in at.dataframe if "EV" in d.value.columns]
     assert pick_tables and pick_tables[0]["レース名"].iloc[0] == "朝1戦"
+
+
+def test_当日レース行構築は予定を上・終了を下で時系列ソートし遅延締切とアツさ判定を反映する():
+    from zeebra.dashboard import _build_today_race_rows
+
+    day = "20261230"
+    day_short = "261230"
+    now = datetime(2026, 12, 30, 11, 0, tzinfo=JST)
+    meetings = {
+        23: MeetingInfo(venue=23, title="唐津杯", day_label="第2日"),
+        24: MeetingInfo(venue=24, title="大村杯", day_label="最終日"),
+    }
+    race_details = [
+        # 終了済み（通常）
+        RaceDetail(day=day, venue=23, no=1, title="終了1R", deadline=datetime(2026, 12, 30, 10, 0, tzinfo=JST)),
+        # 終了済み（番組表どおり）
+        RaceDetail(day=day, venue=24, no=1, title="終了2R", deadline=datetime(2026, 12, 30, 10, 30, tzinfo=JST)),
+        # 番組表では 10:55 で過去だが page_deadline 遅延 11:10 なので予定のまま残る
+        RaceDetail(day=day, venue=23, no=2, title="遅延R", deadline=datetime(2026, 12, 30, 10, 55, tzinfo=JST)),
+        # これからの通常レース
+        RaceDetail(day=day, venue=24, no=2, title="予定通常R", deadline=datetime(2026, 12, 30, 11, 30, tzinfo=JST)),
+        # これからのアツいレース（EV 1.12 -> hot）
+        RaceDetail(day=day, venue=23, no=3, title="予定hotR", deadline=datetime(2026, 12, 30, 11, 5, tzinfo=JST)),
+        # これからの激アツレース（EV 1.25 -> super）
+        RaceDetail(day=day, venue=24, no=3, title="予定superR", deadline=datetime(2026, 12, 30, 11, 20, tzinfo=JST)),
+    ]
+    odds_today = {
+        (day_short, 23, 2): {"day": day, "venue": 23, "no": 2, "page_deadline": "11:10", "odds": {}},
+        (day_short, 23, 3): {"day": day, "venue": 23, "no": 3, "page_deadline": "11:05", "odds": {}},
+        (day_short, 24, 3): {"day": day, "venue": 24, "no": 3, "page_deadline": None, "odds": {}},
+    }
+    preds_today = {
+        (day_short, 23, 2): {
+            "day": day,
+            "venue": 23,
+            "no": 2,
+            "page_deadline": "11:10",
+            "picks": [],
+            "win_probs": [0.4, 0.2, 0.15, 0.1, 0.08, 0.07],
+            "notified": False,
+        },
+        (day_short, 23, 3): {
+            "day": day,
+            "venue": 23,
+            "no": 3,
+            "page_deadline": "11:05",
+            "picks": [{"kind": "単勝", "ticket": "1", "yen": 100, "prob": 0.4, "odds": 2.8, "ev": 1.12}],
+            "win_probs": [0.4, 0.2, 0.15, 0.1, 0.08, 0.07],
+            "notified": True,
+        },
+        (day_short, 24, 3): {
+            "day": day,
+            "venue": 24,
+            "no": 3,
+            "page_deadline": None,
+            "picks": [
+                {"kind": "単勝", "ticket": "1", "yen": 100, "prob": 0.5, "odds": 2.5, "ev": 1.25},
+                {"kind": "2連単", "ticket": "1-2", "yen": 100, "prob": 0.2, "odds": 5.5, "ev": 1.10},
+            ],
+            "win_probs": [0.5, 0.2, 0.1, 0.08, 0.07, 0.05],
+            "notified": True,
+        },
+    }
+
+    rows = _build_today_race_rows(race_details, meetings, odds_today, preds_today, now)
+
+    # 予定が先（11:05, 11:10, 11:20, 11:30）、終了が下（10:00, 10:30）
+    assert [r["race_title"] for r in rows] == ["予定hotR", "遅延R", "予定superR", "予定通常R", "終了1R", "終了2R"]
+    assert [r["finished"] for r in rows] == [False, False, False, False, True, True]
+    assert [r["deadline_str"] for r in rows] == ["11:05", "11:10", "11:20", "11:30", "10:00", "10:30"]
+    assert [r["status_label"] for r in rows] == ["記録済", "記録済", "記録済", "予定", "終了", "終了"]
+    assert [r["hot_level"] for r in rows] == ["hot", "", "super", "", "", ""]
+    assert rows[0]["ev_label"] == "🔥 1.12 (1点)"
+    assert rows[1]["ev_label"] == "-"
+    assert rows[2]["ev_label"] == "🔥🔥 1.25 (2点)"
+    assert rows[0]["meeting_title"] == "唐津杯"
+
+
+def test_当日レース行構築は番組表にない記録済みレースも含め12件超を打ち切らない():
+    from zeebra.dashboard import _build_today_race_rows
+
+    day = "20261230"
+    now = datetime(2026, 12, 30, 9, 0, tzinfo=JST)
+    race_details = [
+        RaceDetail(day=day, venue=23, no=i, title=f"第{i}R", deadline=now + timedelta(minutes=15 * i))
+        for i in range(1, 16)
+    ]
+    preds_today = {
+        ("261230", 24, 1): {
+            "day": day,
+            "venue": 24,
+            "no": 1,
+            "scheduled_deadline": "2026-12-30T10:00:00+09:00",
+            "page_deadline": None,
+            "picks": [{"kind": "単勝", "ticket": "1", "yen": 100, "prob": 0.5, "odds": 2.4, "ev": 1.20}],
+            "win_probs": [0.5, 0.2, 0.1, 0.08, 0.07, 0.05],
+            "notified": True,
+        }
+    }
+
+    rows = _build_today_race_rows(race_details, {}, {}, preds_today, now)
+    assert len(rows) == 16
+    extra = next(r for r in rows if r["venue"] == 24 and r["no"] == 1)
+    assert extra["deadline_str"] == "10:00"
+    assert extra["hot_level"] == "super"
+    assert extra["status_label"] == "記録済"
+
+
+def test_当日レーススタイルは終了をグレーアウトし予定のアツいレースだけハイライトする():
+    from zeebra.dashboard import _STYLE_FINISHED, _STYLE_HOT, _STYLE_HOT_SUPER, _style_today_races
+
+    display_df = pd.DataFrame(
+        [
+            {"締切": "11:05", "場": "23 唐津", "R": 1, "レース名": "通常", "状態": "予定", "注目EV": "-"},
+            {"締切": "11:10", "場": "23 唐津", "R": 2, "レース名": "hot", "状態": "記録済", "注目EV": "🔥 1.12 (1点)"},
+            {
+                "締切": "11:20",
+                "場": "23 唐津",
+                "R": 3,
+                "レース名": "super",
+                "状態": "記録済",
+                "注目EV": "🔥🔥 1.25 (1点)",
+            },
+            {
+                "締切": "10:00",
+                "場": "23 唐津",
+                "R": 4,
+                "レース名": "終了hot",
+                "状態": "終了",
+                "注目EV": "🔥🔥 1.30 (1点)",
+            },
+            {"締切": "10:30", "場": "23 唐津", "R": 5, "レース名": "終了通常", "状態": "終了", "注目EV": "-"},
+        ]
+    )
+    meta_df = pd.DataFrame(
+        [
+            {"finished": False, "hot_level": ""},
+            {"finished": False, "hot_level": "hot"},
+            {"finished": False, "hot_level": "super"},
+            {"finished": True, "hot_level": "super"},
+            {"finished": True, "hot_level": ""},
+        ]
+    )
+
+    styled = _style_today_races(display_df, meta_df)
+    ctx = styled._compute().ctx
+
+    def _row_css(row_idx):
+        return "; ".join(f"{k}: {v}" for k, v in ctx.get((row_idx, 0), []))
+
+    # 通常予定行にはスタイルを付けない（ライト・ダーク両対応）
+    assert _row_css(0) == ""
+    # 予定の hot / super 行に暖色ハイライトが付く
+    assert _row_css(1) == _STYLE_HOT
+    assert _row_css(2) == _STYLE_HOT_SUPER
+    # 終了行はアツいレースでもグレーアウトを優先する
+    assert _row_css(3) == _STYLE_FINISHED
+    assert _row_css(4) == _STYLE_FINISHED
+
+
+def test_当日レース一覧は終了を下に並べてフィルタと終了開催場のミュートを描画する(tmp_path, monkeypatch):
+    now = datetime.now(JST)
+    today = now.strftime("%Y%m%d")
+    past_deadline = now - timedelta(minutes=30)
+    future_hot = now + timedelta(minutes=25)
+    future_normal = now + timedelta(minutes=50)
+
+    (tmp_path / f"b{today[2:]}.lzh").write_bytes(b"placeholder")
+    preds_dir = tmp_path / "predictions"
+    preds_dir.mkdir(parents=True)
+    captured_iso = (now - timedelta(minutes=2)).isoformat(timespec="seconds")
+    pred_hot = {
+        "captured_at": captured_iso,
+        "day": today,
+        "venue": 23,
+        "no": 2,
+        "scheduled_deadline": future_hot.isoformat(timespec="seconds"),
+        "page_deadline": None,
+        "lead_minutes": 5,
+        "win_probs": [0.52, 0.16, 0.12, 0.08, 0.07, 0.05],
+        "picks": [{"kind": "単勝", "ticket": "1", "yen": 100, "prob": 0.52, "odds": 2.4, "ev": 1.25}],
+        "notified": True,
+    }
+    (preds_dir / f"{today}.jsonl").write_text(json.dumps(pred_hot) + "\n", encoding="utf-8")
+
+    meetings = {
+        22: MeetingInfo(venue=22, title="福岡モーニング", day_label="第1日"),
+        23: MeetingInfo(venue=23, title="唐津カップ", day_label="第2日"),
+    }
+    race_details = [
+        RaceDetail(day=today, venue=22, no=12, title="福岡最終R", deadline=past_deadline),
+        RaceDetail(day=today, venue=23, no=2, title="唐津アツR", deadline=future_hot),
+        RaceDetail(day=today, venue=23, no=3, title="唐津通常R", deadline=future_normal),
+    ]
+
+    monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr("zeebra.races._extract", lambda _path: "dummy-program")
+    monkeypatch.setattr("zeebra.venue_info.parse_meetings", lambda _text, _day: (meetings, race_details))
+
+    at = AppTest.from_file(APP_PATH).run(timeout=15)
+    assert not at.exception
+
+    # 全終了の開催場はミュートされたキャプション表示になる
+    assert any("22 福岡（福岡県） / 第1日（全レース終了）" in c.value for c in at.caption)
+
+    race_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
+    assert list(race_el.proto.selection_mode) == [race_el.proto.SelectionMode.SINGLE_ROW]
+    assert race_el.value["レース名"].to_list() == ["唐津アツR", "唐津通常R", "福岡最終R"]
+    assert race_el.value["状態"].to_list() == ["記録済", "予定", "終了"]
+
+    # 「アツいレースのみ」チェックでアツいレースだけに絞られる
+    hot_cb = next(cb for cb in at.checkbox if cb.label == "アツいレースのみ")
+    hot_cb.set_value(True).run(timeout=15)
+    assert not at.exception
+    race_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
+    assert race_el.value["レース名"].to_list() == ["唐津アツR"]
+
+    # 「アツいレースのみ」を戻し「終了済みを隠す」チェックで予定のみになる
+    hot_cb = next(cb for cb in at.checkbox if cb.label == "アツいレースのみ")
+    hide_cb = next(cb for cb in at.checkbox if cb.label == "終了済みを隠す")
+    hot_cb.set_value(False)
+    hide_cb.set_value(True).run(timeout=15)
+    assert not at.exception
+    race_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
+    assert race_el.value["レース名"].to_list() == ["唐津アツR", "唐津通常R"]
+
+
+def test_レース詳細パネルは買い方と1着予測確率と未記録メッセージを描画する():
+    def _detail_app():
+        from zeebra.dashboard import _render_race_detail
+
+        weather = {
+            23: {"icon": "☀️", "label": "快晴", "temp_c": 15.0, "wind_ms": 2.5, "wind_dir": "北"},
+        }
+        _render_race_detail(
+            {
+                "venue": 23,
+                "no": 1,
+                "deadline_str": "11:10",
+                "meeting_title": "唐津カップ",
+                "race_title": "朝1戦",
+                "recorded": True,
+                "finished": False,
+                "picks": [{"kind": "単勝", "ticket": "1", "yen": 100, "prob": 0.55, "odds": 2.3, "ev": 1.265}],
+                "win_probs": [0.55, 0.15, 0.10, 0.08, 0.07, 0.05],
+                "notified": True,
+                "status_label": "記録済",
+            },
+            weather,
+        )
+        _render_race_detail(
+            {
+                "venue": 23,
+                "no": 2,
+                "deadline_str": "11:40",
+                "meeting_title": "唐津カップ",
+                "race_title": "見送り戦",
+                "recorded": True,
+                "finished": False,
+                "picks": [],
+                "win_probs": [0.40, 0.20, 0.15, 0.10, 0.08, 0.07],
+                "notified": False,
+                "status_label": "記録済",
+            },
+            weather,
+        )
+        _render_race_detail(
+            {
+                "venue": 24,
+                "no": 1,
+                "deadline_str": "12:10",
+                "meeting_title": "大村カップ",
+                "race_title": "未記録戦",
+                "recorded": False,
+                "finished": False,
+                "picks": [],
+                "win_probs": None,
+                "notified": False,
+                "status_label": "予定",
+            },
+            weather,
+        )
+
+    at = AppTest.from_function(_detail_app).run(timeout=15)
+    assert not at.exception
+    markdowns = [m.value for m in at.markdown]
+    captions = [c.value for c in at.caption]
+
+    assert any("11:10 23 唐津 1R 朝1戦" in m for m in markdowns)
+    assert any("計 100円（1点）" in c for c in captions)
+    assert any("見送り推奨" in c for c in captions)
+    assert any("オッズ未記録" in c for c in captions)
+    assert any("☀️ 快晴  15.0℃  風 北 2.5m/s" in c for c in captions)
+
+    picks_tables = [d.value for d in at.dataframe if "締切前オッズ" in d.value.columns]
+    assert picks_tables and picks_tables[0]["金額"].iloc[0] == "100円"
+    prob_tables = [d.value for d in at.dataframe if "1着確率" in d.value.columns]
+    assert len(prob_tables) == 2
+    assert prob_tables[0]["1着確率"].iloc[0] == "55.0%"
