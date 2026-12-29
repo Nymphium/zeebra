@@ -9,7 +9,7 @@
 ```sh
 uv run python -m zeebra fetch 120   # 昨日までの120日分を data/ に取得（未公開日・一時エラーはスキップ）
 uv run python -m zeebra daily       # 直近7日の結果取得と、直近14日の ML 精度・EV 検証キャッシュ更新（data/metrics/）
-uv run python -m zeebra backtest    # 学習と、買い方の比較
+uv run python -m zeebra backtest    # 学習と、買い方の比較（2026-08-02以前の成績が data/ に必要）
 uv run python -m zeebra odds 20261229 24 1  # 1レース分の単勝・複勝・2連単・2連複オッズを data/odds/ に追記
 uv run python -m zeebra record      # 当日の各レースの締切5分前にオッズと予測を記録（data/odds/・data/predictions/）し、設定時は Discord に通知
 uv run python -m zeebra ev          # 記録したオッズと成績で、通知ルールの買い目を日別に精算
@@ -53,7 +53,7 @@ Discord 通知を使う場合は `~/.config/zeebra/env` に `DISCORD_WEBHOOK_URL
 
 1. 艇番、選手とモーターの成績、展示タイム、風と波、場ごとの1号艇の有利さから、1着確率を学習する。
 2. 1着確率から3着までの120通りの確率を作り、全券種の的中確率を同じ表から求める。
-3. 日付順に学習60%、選定20%、最終評価20%に分ける。買い方は選定期間の成績で選び、最終評価の期間は選ぶために使わない。
+3. `backtest` は、学習を2026-08-02まで、選定を2026-08-03〜2026-10-14、最終評価を2026-10-15〜2026-12-26に固定して分ける。古い成績を足すと学習だけが増える。2026-12-27以降は使わず、`ev` と `daily` で評価する。買い方は選定期間の成績で選び、最終評価の期間は選ぶために使わない。
 
 ## 数字を読むときの注意
 

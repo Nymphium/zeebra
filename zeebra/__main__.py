@@ -19,6 +19,11 @@ from zeebra.schedule import JST, load_program, parse_schedule, run_schedule
 from zeebra.tickets import TICKETS, ticket_probs
 
 DATA = Path("data")
+# backtest の期間（YYMMDD、両端を含む）。データが増えても、選定に使った日が最終評価に混ざらないよう固定する。
+# 最終評価より後はオッズを記録している期間なので、ev と daily で評価する。
+TRAIN_END = "260802"
+CHOOSE = ("260803", "261014")
+FINAL = ("261015", "261226")
 
 
 def fetch(days):
@@ -73,13 +78,12 @@ def score(races, kind, stakes):
 
 def backtest():
     races = load(DATA)
-    days = sorted({r.day for r in races})
-    a, b = days[len(days) * 6 // 10], days[len(days) * 8 // 10]
-    train = [r for r in races if r.day < a]
-    choose = [r for r in races if a <= r.day < b]
-    final = [r for r in races if r.day >= b]
+    train = [r for r in races if r.day <= TRAIN_END]
+    choose = [r for r in races if CHOOSE[0] <= r.day <= CHOOSE[1]]
+    final = [r for r in races if FINAL[0] <= r.day <= FINAL[1]]
     print(
-        f"学習 {days[0]}〜 {len(train)}レース / 選定 {a}〜 {len(choose)}レース / 最終評価 {b}〜{days[-1]} {len(final)}レース"
+        f"学習 {train[0].day}〜{TRAIN_END} {len(train)}レース / 選定 {'〜'.join(CHOOSE)} {len(choose)}レース"
+        f" / 最終評価 {'〜'.join(FINAL)} {len(final)}レース"
     )
 
     first = lambda rs: np.array([r.order[0] - 1 for r in rs])
