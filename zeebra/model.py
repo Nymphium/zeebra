@@ -1,6 +1,6 @@
 """締切前に分かる情報から、1着確率と着順の決まり方を学習する(条件付きロジット)。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -10,18 +10,26 @@ LANES = np.eye(6)
 VENUES = np.eye(25)
 
 
+def _blind(races):
+    """展示タイム・風・波を伏せたレース。締切前のオッズを記録する時点では、どれも取得していない。"""
+    return [replace(r, exhibition=(None,) * 6, wind=0, wave=0) for r in races]
+
+
+def _centered(values):
+    """レース内の平均との差。欠けた艇は0、全艇が欠けたレースは全艇0。None は nan として受け取る。"""
+    counts = np.sum(~np.isnan(values), axis=1, keepdims=True)
+    mean = np.divide(
+        np.nansum(values, axis=1, keepdims=True), counts, out=np.zeros_like(counts, float), where=counts > 0
+    )
+    return np.nan_to_num(values - mean)
+
+
 def features(races):
     """レース×6艇×特徴量。艇番、選手とモーターの成績、年齢、今節成績、展示タイム、風と波、場ごとの1号艇の有利さ。"""
     racers = np.array([r.racers for r in races], float)
-    times = np.array([r.exhibition for r in races], float)  # None は nan になる
-    times = np.nan_to_num(times - np.nanmean(times, axis=1, keepdims=True))
+    times = _centered(np.array([r.exhibition for r in races], float))
     ages = np.array([r.ages if r.ages else (0,) * 6 for r in races], float)
-    series = np.array([r.series if r.series else (None,) * 6 for r in races], float)
-    counts = np.sum(~np.isnan(series), axis=1, keepdims=True)
-    series_mean = np.divide(
-        np.nansum(series, axis=1, keepdims=True), counts, out=np.zeros_like(counts, float), where=counts > 0
-    )
-    series = np.nan_to_num(series - series_mean)
+    series = _centered(np.array([r.series if r.series else (None,) * 6 for r in races], float))
     gap = racers[:, :, 1] - racers[:, :, 1].mean(axis=1, keepdims=True)
     lanes = np.broadcast_to(LANES, (len(races), 6, 6))
     inner = lanes[:, :, :1]
@@ -98,8 +106,12 @@ def log_loss(p, hit):
     return -np.log(p[np.arange(len(hit)), hit]).mean()
 
 
-def fit(races, l2):
-    x = features(races)
+def fit(races, l2, blind=False):
+    """blind=True は締切前モデル。展示タイム・風・波を伏せて学習する。
+
+    伏せた列は学習で重みが0のまま残るので、予測もレースの展示タイム・風・波に左右されない。
+    """
+    x = features(_blind(races) if blind else races)
     mean, scale = x.mean((0, 1)), x.std((0, 1))
     scale[scale < 1e-12] = 1  # 学習期間に開催のない場など、変化のない列
     x = (x - mean) / scale
