@@ -1,5 +1,6 @@
 """python -m zeebra fetch 日数 / backtest / ev / odds YYYYMMDD 場 レース / record [YYYYMMDD] [分前]"""
 
+import os
 import sys
 import time
 import urllib.request
@@ -11,8 +12,9 @@ import numpy as np
 from zeebra import bets
 from zeebra.ev import evaluate_ev, load_odds
 from zeebra.model import fit, log_loss
+from zeebra.notify import find_picks, format_message, send_discord
 from zeebra.odds import fetch_odds
-from zeebra.races import load
+from zeebra.races import Race, _program, load
 from zeebra.schedule import JST, load_program, parse_schedule, run_schedule
 from zeebra.tickets import TICKETS, ticket_probs
 
@@ -136,6 +138,50 @@ def ev_backtest():
                 print(f"| {kind} | {threshold:.2f} | {r['bets']} | {r['hits']} | {r['roi']:.1%} ±{r['margin']:.1%} |")
 
 
+def record(day, lead_minutes=5):
+    program_text = load_program(day, DATA)
+    races = parse_schedule(program_text, day)
+    webhook = os.environ.get("DISCORD_WEBHOOK_URL", "")
+    fetcher = fetch_odds
+    if webhook:
+        entries = _program(program_text)
+        cutoff = day[2:] if len(day) == 8 else day
+        train = [r for r in load(DATA) if r.day < cutoff]
+        if train:
+            model = fit(train, 100)
+
+            def on_odds(r_day, venue, no, odds, scheduled_deadline, page_deadline):
+                info = entries.get((venue, no), {})
+                if len(info) != 6:
+                    return
+                race = Race(
+                    r_day[2:],
+                    venue,
+                    no,
+                    tuple(info[b][0] for b in range(1, 7)),
+                    (None,) * 6,
+                    0,
+                    0,
+                    (),
+                    frozenset(),
+                    {},
+                    tuple(info[b][1] for b in range(1, 7)),
+                    tuple(info[b][2] for b in range(1, 7)),
+                )
+                orders = model.orders([race])
+                probs_by_kind = {k: ticket_probs(orders, k)[0] for k in ("単勝", "複勝", "2連単", "2連複")}
+                picks = find_picks(probs_by_kind, odds)
+                if picks:
+                    send_discord(webhook, format_message(r_day, venue, no, picks, scheduled_deadline, page_deadline))
+
+            def fetcher(r_day, venue, no, out_dir, scheduled_deadline=None):
+                return fetch_odds(
+                    r_day, venue, no, out_dir=out_dir, scheduled_deadline=scheduled_deadline, on_odds=on_odds
+                )
+
+    run_schedule(races, DATA / "odds", lead_minutes=lead_minutes, fetch=fetcher)
+
+
 if __name__ == "__main__":
     match sys.argv[1:]:
         case ["fetch", days]:
@@ -147,11 +193,10 @@ if __name__ == "__main__":
         case ["odds", day, venue, no]:
             print(fetch_odds(day, int(venue), int(no)))
         case ["record"]:
-            day = datetime.now(JST).strftime("%Y%m%d")
-            run_schedule(parse_schedule(load_program(day, DATA), day), DATA / "odds")
+            record(datetime.now(JST).strftime("%Y%m%d"))
         case ["record", day]:
-            run_schedule(parse_schedule(load_program(day, DATA), day), DATA / "odds")
+            record(day)
         case ["record", day, lead]:
-            run_schedule(parse_schedule(load_program(day, DATA), day), DATA / "odds", lead_minutes=int(lead))
+            record(day, int(lead))
         case _:
             sys.exit(__doc__)

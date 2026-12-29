@@ -104,7 +104,7 @@ def _get(url):
         return response.read().decode("utf-8", "replace")
 
 
-def fetch_odds(day, venue, no, out_dir=Path("data/odds"), sleep=2.0, scheduled_deadline=None):
+def fetch_odds(day, venue, no, out_dir=Path("data/odds"), sleep=2.0, scheduled_deadline=None, on_odds=None):
     """1レース分の単勝・複勝・2連単・2連複オッズを取得し JSONL に追記する。"""
     base = "https://www.boatrace.jp/owpc/pc/race"
     query = f"rno={int(no)}&jcd={int(venue):02d}&hd={day}"
@@ -113,7 +113,7 @@ def fetch_odds(day, venue, no, out_dir=Path("data/odds"), sleep=2.0, scheduled_d
     page_deadline = parse_page_deadline(tf_html, int(no))
     time.sleep(sleep)
     odds.update(parse_odds2tf(_get(f"{base}/odds2tf?{query}")))
-    return save_snapshot(
+    path = save_snapshot(
         out_dir,
         day,
         venue,
@@ -122,3 +122,6 @@ def fetch_odds(day, venue, no, out_dir=Path("data/odds"), sleep=2.0, scheduled_d
         scheduled_deadline=scheduled_deadline,
         page_deadline=page_deadline,
     )
+    if on_odds is not None:
+        on_odds(day, int(venue), int(no), odds, scheduled_deadline, page_deadline)
+    return path
