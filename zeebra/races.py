@@ -8,7 +8,8 @@ from pathlib import Path
 
 CLASSES = {"B2": 0, "B1": 1, "A2": 2, "A1": 3}
 RATE = r"\s*(\d+\.\d\d)"
-RACER = re.compile(rf"([1-6]) \d{{4}}.*?(A1|A2|B1|B2){RATE * 4}\s*\d{{1,3}}?{RATE}\s*\d{{1,3}}?{RATE}")
+PCT = r"(?:100\.00|\s+\d{1,2}\.\d\d)"
+RACER = re.compile(rf"([1-6]) \d{{4}}.*?(A1|A2|B1|B2){RATE * 4}\s*\d{{1,3}}({PCT})\s*\d{{1,3}}({PCT})")
 RACE_HEAD = re.compile(r"\s+(\d{1,2})R\s.*H\d+m.*風\s+\S*\s+(\d+)m\s+波\s+(\d+)cm")
 FINISH = re.compile(r"\s+(\S{1,2})\s+([1-6]) \d{4} .*?\d+\s+\d+\s+(?:(\d\.\d\d)|K)\s")
 KIND = re.compile(r"\s+(単勝|複勝|2連単|2連複|拡連複|3連単|3連複)\s")
@@ -58,7 +59,7 @@ def _results(text):
             continue
         elif m := FINISH.match(line):
             race["place"][int(m[2])] = m[1]
-            race["exhibition"][int(m[2])] = float(m[3]) if m[3] else None
+            race["exhibition"][int(m[2])] = float(m[3]) or None if m[3] else None
         else:
             if m := KIND.match(line):
                 kind, line = m[1], line[m.end() :]

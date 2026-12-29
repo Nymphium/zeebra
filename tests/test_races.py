@@ -72,3 +72,11 @@ def test_全券種の払戻金と返還対象の艇を読む():
         "3連複": {(1, 3, 4): 1140},
     }
     assert race.void == {5, 6}
+
+
+def test_モーターとボートの2率100パーセントと展示0秒を正しく読む():
+    program = PROGRAM.replace("56 31.85 60 30.17", "29100.00159100.00")
+    result = RESULT.replace("K .    K .", "0.00   K .")
+    [race] = parse("261226", program, result)
+    assert race.racers[2] == (3, 6.44, 44.14, 6.06, 43.75, 100.0, 100.0)
+    assert race.exhibition[4] is None
