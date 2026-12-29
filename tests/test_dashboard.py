@@ -2,17 +2,25 @@
 
 import importlib
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
 import pytest
+import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 from zeebra.daily import _write_jsonl
 from zeebra.schedule import JST
+from zeebra.venue_info import MeetingInfo, RaceDetail
 
 APP_PATH = str(Path(__file__).resolve().parent.parent / "zeebra/dashboard.py")
+
+
+@pytest.fixture(autouse=True)
+def _offline_dashboard(monkeypatch):
+    monkeypatch.setenv("ZEEBRA_DISABLE_WEATHER", "1")
+    st.cache_data.clear()
 
 
 def _sample_daily_row(*, day="261229", races=150, live_bets=5, ev_bets=5, full=None):
@@ -356,3 +364,165 @@ def test_レース数重み付き移動平均は日付間隔とレース数を�
     assert ma[1] == pytest.approx(1.20)
     # 12/10 の直近7日窓には 12/01・12/02 は入らない
     assert ma[2] == pytest.approx(1.20)
+
+
+def test_本日の開催場とこれからのレースと天候とレース名を描画する(tmp_path, monkeypatch):
+    now = datetime.now(JST)
+    today = now.strftime("%Y%m%d")
+    d1 = now + timedelta(minutes=20)
+    d2 = now + timedelta(minutes=45)
+    d3 = now + timedelta(minutes=70)
+
+    (tmp_path / f"b{today[2:]}.lzh").write_bytes(b"placeholder")
+    odds_dir = tmp_path / "odds"
+    preds_dir = tmp_path / "predictions"
+    odds_dir.mkdir(parents=True)
+    preds_dir.mkdir(parents=True)
+
+    captured_iso = (now - timedelta(minutes=1)).isoformat(timespec="seconds")
+    recorded_odds = {
+        "captured_at": captured_iso,
+        "day": today,
+        "venue": 23,
+        "no": 1,
+        "odds": {"単勝": {"1": 2.1}},
+        "scheduled_deadline": d1.isoformat(timespec="seconds"),
+        "page_deadline": None,
+    }
+    (odds_dir / f"{today}.jsonl").write_text(json.dumps(recorded_odds) + "\n", encoding="utf-8")
+
+    recorded_pred = {
+        "captured_at": captured_iso,
+        "day": today,
+        "venue": 23,
+        "no": 1,
+        "scheduled_deadline": d1.isoformat(timespec="seconds"),
+        "page_deadline": None,
+        "lead_minutes": 5,
+        "win_probs": [0.58, 0.14, 0.10, 0.08, 0.06, 0.04],
+        "picks": [{"kind": "単勝", "ticket": "1", "yen": 100, "prob": 0.58, "odds": 2.1, "ev": 1.22}],
+        "notified": True,
+    }
+    (preds_dir / f"{today}.jsonl").write_text(json.dumps(recorded_pred) + "\n", encoding="utf-8")
+
+    meetings = {
+        23: MeetingInfo(venue=23, title="第67回佐賀県選手権 唐津ぴ~ぷる杯", day_label="第2日"),
+        24: MeetingInfo(venue=24, title="年末感謝競走", day_label="第6日"),
+    }
+    race_details = [
+        RaceDetail(day=today, venue=23, no=1, title="朝1戦", deadline=d1),
+        RaceDetail(day=today, venue=23, no=2, title="予選特賞", deadline=d2),
+        RaceDetail(day=today, venue=24, no=1, title="一般戦", deadline=d3),
+    ]
+
+    monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("ZEEBRA_DISABLE_WEATHER", raising=False)
+    monkeypatch.setattr("zeebra.races._extract", lambda _path: "dummy-program")
+    monkeypatch.setattr("zeebra.venue_info.parse_meetings", lambda _text, _day: (meetings, race_details))
+    monkeypatch.setattr(
+        "zeebra.venue_info.fetch_weather",
+        lambda venues: (
+            {
+                23: {
+                    "temp_c": 14.5,
+                    "weather_code": 0,
+                    "icon": "☀️",
+                    "label": "快晴",
+                    "wind_ms": 3.2,
+                    "wind_dir": "北西",
+                }
+            }
+            if 23 in venues
+            else {}
+        ),
+    )
+
+    at = AppTest.from_file(APP_PATH).run(timeout=15)
+    assert not at.exception
+
+    metrics_by_label = {m.label: m for m in at.metric}
+    assert metrics_by_label["当日予定"].value == "3 R"
+    assert metrics_by_label["残り予定"].value == "2 R"
+    assert metrics_by_label["次の締切"].value == f"{d2.strftime('%H:%M')} (23 唐津 2R 予選特賞)"
+
+    markdowns = [m.value for m in at.markdown]
+    captions = [c.value for c in at.caption]
+    subheaders = [s.value for s in at.subheader]
+
+    assert "本日の開催場" in subheaders
+    assert "これからのレース（直近12件）" in subheaders
+    assert any("23 唐津（佐賀県） / 第2日" in m for m in markdowns)
+    assert any("第67回佐賀県選手権 唐津ぴ~ぷる杯" in m for m in markdowns)
+    assert any("☀️ 快晴  14.5℃  風 北西 3.2m/s" in m for m in markdowns)
+    assert any("24 大村（長崎県） / 第6日" in m for m in markdowns)
+    assert any("年末感謝競走" in m for m in markdowns)
+    assert any(f"{d1.strftime('%H:%M')} 〜 {d2.strftime('%H:%M')} / 1/2 R" in c for c in captions)
+    assert any("天候: 取得不可" in c for c in captions)
+
+    upcoming_tables = [d.value for d in at.dataframe if "状態" in d.value.columns]
+    assert upcoming_tables and list(upcoming_tables[0].columns) == ["締切", "場", "R", "レース名", "状態"]
+    assert upcoming_tables[0]["レース名"].to_list() == ["朝1戦", "予選特賞", "一般戦"]
+    assert upcoming_tables[0]["状態"].to_list() == ["記録済", "予定", "予定"]
+
+    pick_tables = [d.value for d in at.dataframe if "EV" in d.value.columns]
+    assert pick_tables and pick_tables[0]["レース名"].iloc[0] == "朝1戦"
+
+    recorded_tables = [d.value for d in at.dataframe if "本命" in d.value.columns]
+    assert recorded_tables and recorded_tables[0]["レース名"].iloc[0] == "朝1戦"
+
+
+def test_実形式の番組表テキストから開催情報とレース名を読み込み天候無効時はHTTPを呼ばない(tmp_path, monkeypatch):
+    today = datetime.now(JST).strftime("%Y%m%d")
+    day_iso = f"{today[:4]}-{today[4:6]}-{today[6:8]}"
+
+    (tmp_path / f"b{today[2:]}.lzh").write_bytes(b"placeholder")
+    preds_dir = tmp_path / "predictions"
+    preds_dir.mkdir(parents=True)
+    pred = {
+        "captured_at": f"{day_iso}T08:38:00+09:00",
+        "day": today,
+        "venue": 23,
+        "no": 1,
+        "scheduled_deadline": f"{day_iso}T08:43:00+09:00",
+        "page_deadline": "08:43",
+        "lead_minutes": 5,
+        "win_probs": [0.55, 0.15, 0.10, 0.08, 0.07, 0.05],
+        "picks": [{"kind": "単勝", "ticket": "1", "yen": 100, "prob": 0.55, "odds": 2.2, "ev": 1.21}],
+        "notified": True,
+    }
+    (preds_dir / f"{today}.jsonl").write_text(json.dumps(pred) + "\n", encoding="utf-8")
+
+    program_text = (
+        "STARTB\n"
+        "23BBGN\n"
+        "ボートレース唐　津   １２月３０日  第６７回佐賀県選手権　唐津ぴ～ぷる杯  第　２日\n"
+        "\n"
+        "                            ＊＊＊　番組表　＊＊＊\n"
+        "\n"
+        "          第６７回佐賀県選手権　唐津ぴ～ぷる杯\n"
+        "\n"
+        "   第　２日          ２０２６年１２月３０日                  ボートレース唐　津\n"
+        "\n"
+        "　１Ｒ  朝１戦　　　　        Ｈ１８００ｍ  電話投票締切予定０８：４３ \n"
+        "　２Ｒ  予選特賞　　　        Ｈ１８００ｍ  電話投票締切予定０９：１５ \n"
+        "23BEND\n"
+    )
+
+    def _forbid_fetch(_venues):
+        raise AssertionError("ZEEBRA_DISABLE_WEATHER=1 must skip fetch_weather")
+
+    monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr("zeebra.races._extract", lambda _path: program_text)
+    monkeypatch.setattr("zeebra.venue_info.fetch_weather", _forbid_fetch)
+
+    at = AppTest.from_file(APP_PATH).run(timeout=15)
+    assert not at.exception
+
+    markdowns = [m.value for m in at.markdown]
+    captions = [c.value for c in at.caption]
+    assert any("23 唐津（佐賀県）" in m for m in markdowns)
+    assert any("第67回佐賀県選手権" in m for m in markdowns)
+    assert any("天候: 取得不可" in c for c in captions)
+
+    pick_tables = [d.value for d in at.dataframe if "EV" in d.value.columns]
+    assert pick_tables and pick_tables[0]["レース名"].iloc[0] == "朝1戦"

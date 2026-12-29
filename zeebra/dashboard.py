@@ -18,39 +18,15 @@ import streamlit as st
 from zeebra.daily import format_day, load_jsonl
 from zeebra.notify import KINDS
 from zeebra.races import _extract
-from zeebra.schedule import JST, notifiable, parse_schedule
-
-VENUES = {
-    1: "桐生",
-    2: "戸田",
-    3: "江戸川",
-    4: "平和島",
-    5: "多摩川",
-    6: "浜名湖",
-    7: "蒲郡",
-    8: "常滑",
-    9: "津",
-    10: "三国",
-    11: "びわこ",
-    12: "住之江",
-    13: "尼崎",
-    14: "鳴門",
-    15: "丸亀",
-    16: "児島",
-    17: "宮島",
-    18: "徳山",
-    19: "下関",
-    20: "若松",
-    21: "芦屋",
-    22: "福岡",
-    23: "唐津",
-    24: "大村",
-}
+from zeebra.schedule import JST, notifiable
+from zeebra.venue_info import VENUE_INFO, fetch_weather, parse_meetings
 
 
 def venue_label(venue):
     v = int(venue)
-    return f"{v:02d} {VENUES.get(v, str(v))}"
+    info = VENUE_INFO.get(v)
+    name = info[0] if info else str(v)
+    return f"{v:02d} {name}"
 
 
 def _data_dir():
@@ -68,25 +44,50 @@ def _read_status(metrics_dir):
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def _load_today_schedule(program_path_str, day, mtime_ns, size):
+def _load_today_program(program_path_str, day, mtime_ns, size):
     path = Path(program_path_str)
     if not path.exists() or size == 0:
-        return [], None
+        return {}, [], None
     try:
-        return parse_schedule(_extract(path), day), None
+        meetings, race_details = parse_meetings(_extract(path), day)
+        return meetings, race_details, None
     except (subprocess.CalledProcessError, OSError) as err:
-        return [], f"番組表 ({path.name}) の展開に失敗しました: {err}"
+        return {}, [], f"番組表 ({path.name}) の展開に失敗しました: {err}"
 
 
-def _today_schedule(data_dir, day):
+def _today_program(data_dir, day):
     path = data_dir / f"b{day[2:]}.lzh"
     if not path.exists():
-        return [], None
+        return {}, [], None
     try:
         stat = path.stat()
     except OSError as err:
-        return [], f"番組表 ({path.name}) を読めませんでした: {err}"
-    return _load_today_schedule(str(path), day, stat.st_mtime_ns, stat.st_size)
+        return {}, [], f"番組表 ({path.name}) を読めませんでした: {err}"
+    return _load_today_program(str(path), day, stat.st_mtime_ns, stat.st_size)
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _load_venue_weather(venues_tuple):
+    if not venues_tuple or os.environ.get("ZEEBRA_DISABLE_WEATHER") == "1":
+        return {}
+    return fetch_weather(venues_tuple)
+
+
+def _format_weather(weather):
+    if not weather:
+        return None
+    parts = []
+    sky = " ".join(p for p in (weather.get("icon"), weather.get("label")) if p)
+    if sky:
+        parts.append(sky)
+    temp_c = weather.get("temp_c")
+    if temp_c is not None:
+        parts.append(f"{temp_c:.1f}℃")
+    wind_ms = weather.get("wind_ms")
+    wind_dir = weather.get("wind_dir") or ""
+    if wind_ms is not None:
+        parts.append(f"風 {wind_dir} {wind_ms:.1f}m/s" if wind_dir else f"風 {wind_ms:.1f}m/s")
+    return "  ".join(parts) if parts else None
 
 
 @st.cache_data(ttl=60, show_spinner=False)
@@ -254,21 +255,23 @@ def _render_today(data_dir, status):
     now = datetime.now(JST)
     today = now.strftime("%Y%m%d")
     today_short = today[2:]
-    schedule, schedule_error = _today_schedule(data_dir, today)
+    meetings, race_details, program_error = _today_program(data_dir, today)
+    ordered_races = sorted(race_details, key=lambda r: (r.deadline, r.venue, r.no))
     odds_today, odds_total_races = _today_records(data_dir / "odds", today, required_key="odds")
     preds_today, preds_total_races = _today_records(data_dir / "predictions", today)
 
-    if schedule_error:
-        st.warning(schedule_error)
+    if program_error:
+        st.warning(program_error)
 
-    total_races = len(schedule)
+    total_races = len(ordered_races)
     recorded_count = len(odds_today)
-    remaining = [r for r in schedule if r.deadline > now and (today_short, r.venue, r.no) not in odds_today]
-    next_deadline = (
-        remaining[0].deadline.strftime("%H:%M") + f" ({venue_label(remaining[0].venue)} {remaining[0].no}R)"
-        if remaining
-        else "なし"
-    )
+    remaining = [r for r in ordered_races if r.deadline > now and (today_short, r.venue, r.no) not in odds_today]
+    if remaining:
+        nxt = remaining[0]
+        title_part = f" {nxt.title}" if nxt.title else ""
+        next_deadline = f"{nxt.deadline.strftime('%H:%M')} ({venue_label(nxt.venue)} {nxt.no}R{title_part})"
+    else:
+        next_deadline = "なし"
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("当日予定", f"{total_races} R" if total_races else "番組表なし")
@@ -298,11 +301,66 @@ def _render_today(data_dir, status):
             "まだ日次評価キャッシュがありません。`uv run python -m zeebra daily` を実行すると精度・収支が表示されます。"
         )
 
+    active_venues = sorted(set(meetings) | {r.venue for r in ordered_races})
+    if active_venues:
+        weather_by_venue = _load_venue_weather(tuple(active_venues))
+        races_by_venue = {}
+        for r in ordered_races:
+            races_by_venue.setdefault(r.venue, []).append(r)
+
+        st.subheader("本日の開催場")
+        for i in range(0, len(active_venues), 3):
+            cols = st.columns(3)
+            for col, venue in zip(cols, active_venues[i : i + 3]):
+                info = VENUE_INFO.get(venue)
+                prefecture = info[1] if info else ""
+                meeting = meetings.get(venue)
+                day_label = meeting.day_label if meeting else ""
+                meeting_title = meeting.title if meeting else ""
+                v_races = races_by_venue.get(venue, [])
+                v_recorded = sum(1 for r in v_races if (today_short, venue, r.no) in odds_today)
+
+                header = f"{venue_label(venue)}（{prefecture}）" if prefecture else venue_label(venue)
+                if day_label:
+                    header = f"{header} / {day_label}"
+
+                with col, st.container(border=True):
+                    st.markdown(f"**{header}**")
+                    if meeting_title:
+                        st.markdown(meeting_title)
+                    if v_races:
+                        first_t = v_races[0].deadline.strftime("%H:%M")
+                        last_t = v_races[-1].deadline.strftime("%H:%M")
+                        st.caption(f"{first_t} 〜 {last_t} / {v_recorded}/{len(v_races)} R")
+                    else:
+                        st.caption(f"{v_recorded}/0 R")
+                    weather_text = _format_weather(weather_by_venue.get(venue))
+                    if weather_text:
+                        st.markdown(weather_text)
+                    else:
+                        st.caption("天候: 取得不可")
+
+    upcoming = [r for r in ordered_races if r.deadline > now]
+    if upcoming:
+        st.subheader("これからのレース（直近12件）")
+        upcoming_rows = [
+            {
+                "締切": r.deadline.strftime("%H:%M"),
+                "場": venue_label(r.venue),
+                "R": r.no,
+                "レース名": r.title or "-",
+                "状態": "記録済" if (today_short, r.venue, r.no) in odds_today else "予定",
+            }
+            for r in upcoming[:12]
+        ]
+        st.dataframe(pd.DataFrame(upcoming_rows), hide_index=True, width="stretch")
+
     st.subheader("当日のライブ予測・EV候補")
     if not preds_today:
         st.caption("当日の予測ログ（data/predictions/）はまだありません。")
         return
 
+    race_titles = {(r.venue, r.no): r.title for r in ordered_races}
     pick_rows, race_rows = [], []
     for (_, venue, no), pred in sorted(
         preds_today.items(), key=lambda kv: (kv[1].get("captured_at", ""), kv[0][1], kv[0][2]), reverse=True
@@ -311,11 +369,13 @@ def _render_today(data_dir, status):
         top_boat = int(np.argmax(probs)) + 1 if len(probs) == 6 else None
         top_prob = max(probs) if len(probs) == 6 else None
         deadline = pred.get("page_deadline") or (pred.get("scheduled_deadline") or "")[11:16]
+        race_title = race_titles.get((venue, no)) or "-"
         race_rows.append(
             {
                 "取得時刻": (pred.get("captured_at") or "")[11:19],
                 "場": venue_label(venue),
                 "R": no,
+                "レース名": race_title,
                 "締切": deadline,
                 "本命": f"{top_boat}号艇" if top_boat else "-",
                 "1着予測": f"{top_prob:.1%}" if top_prob is not None else "-",
@@ -329,6 +389,7 @@ def _render_today(data_dir, status):
                     "取得時刻": (pred.get("captured_at") or "")[11:19],
                     "場": venue_label(venue),
                     "R": no,
+                    "レース名": race_title,
                     "締切": deadline,
                     "券種": p["kind"],
                     "組": p["ticket"],
