@@ -2,7 +2,7 @@
 
 import json
 
-from zeebra.odds import parse_odds2tf, parse_oddstf, save_snapshot
+from zeebra.odds import parse_odds2tf, parse_oddstf, parse_page_deadline, save_snapshot
 
 ODDSTF = """
 <table>
@@ -79,3 +79,10 @@ def test_取得したオッズをJSONL形式で追記保存する(tmp_path):
     assert [row["no"] for row in lines] == [1, 2]
     assert lines[0]["venue"] == 24
     assert lines[0]["odds"]["単勝"]["1"] == 7.5
+
+
+def test_oddstfのHTMLから指定レースの締切予定時刻を読む():
+    html = "<table><tr><th>締切予定時刻</th><td>15:10</td><td>15:40</td><td>16:12</td></tr></table>"
+    assert parse_page_deadline(html, 1) == "15:10"
+    assert parse_page_deadline(html, 3) == "16:12"
+    assert parse_page_deadline(html, 4) is None

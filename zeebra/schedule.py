@@ -44,9 +44,13 @@ def recorded_keys(out_dir, day):
     keys = set()
     with path.open(encoding="utf-8") as f:
         for line in f:
-            if line.strip():
+            if not line.strip():
+                continue
+            try:
                 row = json.loads(line)
                 keys.add((int(row["venue"]), int(row["no"])))
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                continue
     return keys
 
 
@@ -91,9 +95,9 @@ def run_schedule(
         if now() >= race.deadline:
             continue
         try:
-            fetch(race.day, race.venue, race.no, out_dir=out_dir)
+            fetch(race.day, race.venue, race.no, out_dir=out_dir, scheduled_deadline=race.deadline.isoformat())
             done.add((race.venue, race.no))
             print(f"recorded {race.day} v{race.venue:02d} {race.no}R", flush=True)
-        except (OSError, ValueError) as err:
+        except Exception as err:  # noqa: BLE001 - IncompleteRead や BadStatusLine でも後続レースを止めない
             print(f"error {race.day} v{race.venue:02d} {race.no}R: {err}", flush=True)
         last_fetch = now()

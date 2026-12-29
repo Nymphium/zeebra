@@ -29,9 +29,12 @@ def load_odds(directory):
             for line in f:
                 if not line.strip():
                     continue
-                row = json.loads(line)
-                day = row["day"][2:] if len(row["day"]) == 8 else row["day"]
-                out[(day, int(row["venue"]), int(row["no"]))] = row["odds"]
+                try:
+                    row = json.loads(line)
+                    day = row["day"][2:] if len(row["day"]) == 8 else row["day"]
+                    out[(day, int(row["venue"]), int(row["no"]))] = row["odds"]
+                except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                    continue
     return out
 
 
@@ -54,11 +57,7 @@ def evaluate_ev(races, probs, kind, odds_map, threshold):
     total_back = int(back.sum())
     total_bets = int(stakes.sum())
     roi = total_back / total_cost if total_cost else 0.0
-    margin = (
-        1.96 * float(np.sqrt(((back - roi * cost) ** 2).sum())) / total_cost
-        if total_cost
-        else 0.0
-    )
+    margin = 1.96 * float(np.sqrt(((back - roi * cost) ** 2).sum())) / total_cost if total_cost else 0.0
     return {
         "bets": total_bets,
         "hits": int((back > 0).sum()),

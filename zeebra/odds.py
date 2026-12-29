@@ -12,6 +12,8 @@ _ROW = re.compile(r"<tr[^>]*>(.*?)</tr>", re.DOTALL)
 _CELL = re.compile(r"<td[^>]*>(.*?)</td>", re.DOTALL)
 _ODDS_POINT = re.compile(r'<td[^>]*class="[^"]*oddsPoint[^"]*"[^>]*>(.*?)</td>', re.DOTALL)
 _TAG = re.compile(r"<[^>]+>")
+_DEADLINE_ROW = re.compile(r"<tr[^>]*>.*?締切予定時刻.*?</tr>", re.DOTALL)
+_TIME_CELL = re.compile(r"<td[^>]*>\s*(\d{1,2}:\d{2})\s*</td>")
 
 
 def _text(fragment):
@@ -66,7 +68,16 @@ def parse_odds2tf(html):
     return {"2連単": _parse_matrix(tbodies[0]), "2連複": _parse_matrix(tbodies[1])}
 
 
-def save_snapshot(directory, day, venue, no, odds, captured_at=None):
+def parse_page_deadline(html, no):
+    """oddstf ページの締切予定時刻表から、no レース目の HH:MM を返す。"""
+    match = _DEADLINE_ROW.search(html)
+    if not match:
+        return None
+    times = _TIME_CELL.findall(match[0])
+    return times[no - 1] if 1 <= no <= len(times) else None
+
+
+def save_snapshot(directory, day, venue, no, odds, captured_at=None, scheduled_deadline=None, page_deadline=None):
     """1レース分のオッズを日付ごとの JSONL ファイルに追記する。"""
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
@@ -77,6 +88,10 @@ def save_snapshot(directory, day, venue, no, odds, captured_at=None):
         "no": int(no),
         "odds": odds,
     }
+    if scheduled_deadline is not None:
+        record["scheduled_deadline"] = scheduled_deadline
+    if page_deadline is not None:
+        record["page_deadline"] = page_deadline
     path = directory / f"{day}.jsonl"
     with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -89,11 +104,21 @@ def _get(url):
         return response.read().decode("utf-8", "replace")
 
 
-def fetch_odds(day, venue, no, out_dir=Path("data/odds"), sleep=2.0):
+def fetch_odds(day, venue, no, out_dir=Path("data/odds"), sleep=2.0, scheduled_deadline=None):
     """1レース分の単勝・複勝・2連単・2連複オッズを取得し JSONL に追記する。"""
     base = "https://www.boatrace.jp/owpc/pc/race"
     query = f"rno={int(no)}&jcd={int(venue):02d}&hd={day}"
-    odds = parse_oddstf(_get(f"{base}/oddstf?{query}"))
+    tf_html = _get(f"{base}/oddstf?{query}")
+    odds = parse_oddstf(tf_html)
+    page_deadline = parse_page_deadline(tf_html, int(no))
     time.sleep(sleep)
     odds.update(parse_odds2tf(_get(f"{base}/odds2tf?{query}")))
-    return save_snapshot(out_dir, day, venue, no, odds)
+    return save_snapshot(
+        out_dir,
+        day,
+        venue,
+        no,
+        odds,
+        scheduled_deadline=scheduled_deadline,
+        page_deadline=page_deadline,
+    )

@@ -37,11 +37,27 @@ def test_締切前の時刻まで待機して対象レースを順に記録す�
         slept.append(seconds)
         clock[0] += timedelta(seconds=seconds)
 
-    def fake_fetch(day, venue, no, out_dir):
+    def fake_fetch(day, venue, no, out_dir, scheduled_deadline=None):
         fetched.append((day, venue, no))
-        save_snapshot(out_dir, day, venue, no, {"単勝": {"1": 1.5}}, captured_at=clock[0].isoformat())
+        save_snapshot(
+            out_dir,
+            day,
+            venue,
+            no,
+            {"単勝": {"1": 1.5}},
+            captured_at=clock[0].isoformat(),
+            scheduled_deadline=scheduled_deadline,
+        )
 
-    run_schedule(races, out_dir=tmp_path, lead_minutes=5, gap_seconds=1.0, now=lambda: clock[0], sleep=fake_sleep, fetch=fake_fetch)
+    run_schedule(
+        races,
+        out_dir=tmp_path,
+        lead_minutes=5,
+        gap_seconds=1.0,
+        now=lambda: clock[0],
+        sleep=fake_sleep,
+        fetch=fake_fetch,
+    )
     assert fetched == [("20261229", 24, 1), ("20261229", 24, 2)]
     assert slept == [120.0, 1680.0]  # 15:12 まで待機 → 15:40 まで待機
     assert recorded_keys(tmp_path, "20261229") == {(24, 1), (24, 2)}
@@ -56,11 +72,18 @@ def test_記録済みレースをスキップして再開できる(tmp_path):
     def fake_sleep(seconds):
         clock[0] += timedelta(seconds=seconds)
 
-    def fake_fetch(day, venue, no, out_dir):
+    def fake_fetch(day, venue, no, out_dir, scheduled_deadline=None):
         fetched.append((day, venue, no))
 
     run_schedule(races, out_dir=tmp_path, lead_minutes=5, now=lambda: clock[0], sleep=fake_sleep, fetch=fake_fetch)
     assert fetched == [("20261229", 24, 2)]
+
+
+def test_壊れたJSONL行があっても記録済みレースをスキップできる(tmp_path):
+    save_snapshot(tmp_path, "20261229", 24, 1, {"単勝": {"1": 1.5}}, captured_at="2026-12-29T15:12:00+09:00")
+    with (tmp_path / "20261229.jsonl").open("a", encoding="utf-8") as f:
+        f.write('{"venue": 24, "no": 2, broken')
+    assert recorded_keys(tmp_path, "20261229") == {(24, 1)}
 
 
 def test_取得エラーが起きても後続レースを継続する(tmp_path):
@@ -71,9 +94,9 @@ def test_取得エラーが起きても後続レースを継続する(tmp_path):
     def fake_sleep(seconds):
         clock[0] += timedelta(seconds=seconds)
 
-    def fake_fetch(day, venue, no, out_dir):
+    def fake_fetch(day, venue, no, out_dir, scheduled_deadline=None):
         if (venue, no) == (24, 1):
-            raise OSError("temporary error")
+            raise RuntimeError("incomplete read")
         fetched.append((day, venue, no))
 
     run_schedule(races, out_dir=tmp_path, lead_minutes=5, now=lambda: clock[0], sleep=fake_sleep, fetch=fake_fetch)

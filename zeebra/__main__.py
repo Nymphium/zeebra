@@ -133,9 +133,7 @@ def ev_backtest():
         for threshold in (0.95, 1.0, 1.05, 1.1, 1.2):
             r = evaluate_ev(target, probs, kind, odds_map, threshold)
             if r["bets"]:
-                print(
-                    f"| {kind} | {threshold:.2f} | {r['bets']} | {r['hits']} | {r['roi']:.1%} ±{r['margin']:.1%} |"
-                )
+                print(f"| {kind} | {threshold:.2f} | {r['bets']} | {r['hits']} | {r['roi']:.1%} ±{r['margin']:.1%} |")
 
 
 if __name__ == "__main__":
