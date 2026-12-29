@@ -16,13 +16,14 @@ def features(races):
     racers = np.array([r.racers for r in races], float)
     times = np.array([r.exhibition for r in races], float)  # None は nan になる
     times = np.nan_to_num(times - np.nanmean(times, axis=1, keepdims=True))
+    gap = racers[:, :, 1] - racers[:, :, 1].mean(axis=1, keepdims=True)
     lanes = np.broadcast_to(LANES, (len(races), 6, 6))
     inner = lanes[:, :, :1]
     wind, wave = (np.array([getattr(r, name) for r in races], float)[:, None, None] for name in ("wind", "wave"))
     venue = VENUES[[r.venue for r in races]][:, None, :]
     return np.concatenate(
-        [lanes[:, :, 1:], racers, times[:, :, None], inner * racers[:, :, :2], lanes[:, :, 1:] * wind, inner * wave]
-        + [inner * venue],
+        [lanes[:, :, 1:], racers, times[:, :, None], inner * racers[:, :, :2], inner * np.tanh(gap[:, :, None] / 2)]
+        + [lanes[:, :, 1:] * wind, inner * wave, inner * venue],
         axis=2,
     )
 
