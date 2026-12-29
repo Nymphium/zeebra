@@ -1,14 +1,30 @@
-"""期待値候補を抽出し、Discord Webhook へ通知する。"""
+"""通知ルールで買い目を選び、Discord Webhook へ通知する。
+
+通知ルール: 単勝・複勝・2連単・2連複のうち、締切前モデルの的中確率が10%以上で、確率 × 締切前オッズ > 1.05
+（複勝は下限オッズ）の買い目を、期待値の高い順に1レース最大3点、各100円。
+"""
 
 import json
 import urllib.request
 
-from zeebra.ev import _odds_value, _ticket_key
-from zeebra.tickets import TICKETS
+from zeebra.model import fit
+from zeebra.races import Race
+from zeebra.tickets import TICKETS, ticket_probs
+
+KINDS = ("単勝", "複勝", "2連単", "2連複")
 
 
-def find_picks(probs_by_kind, odds, threshold=1.05, stake_yen=100, max_picks=3):
-    """予測確率 * オッズ > threshold の買い目を期待値順に上限件数まで返す。"""
+def _ticket_key(ticket):
+    return "-".join(map(str, ticket))
+
+
+def _odds_value(raw):
+    # 複勝は [下限, 上限] なので保守的に下限を使う
+    return float(raw[0]) if isinstance(raw, list) else float(raw)
+
+
+def find_picks(probs_by_kind, odds, threshold=1.05, stake_yen=100, max_picks=3, min_prob=0.10):
+    """的中確率が min_prob 以上で、確率 * オッズ > threshold の買い目を期待値順に上限件数まで返す。"""
     picks = []
     for kind, probs in probs_by_kind.items():
         by_kind = odds.get(kind, {})
@@ -19,7 +35,7 @@ def find_picks(probs_by_kind, odds, threshold=1.05, stake_yen=100, max_picks=3):
                 continue
             odd = _odds_value(raw)
             ev = float(probs[j]) * odd
-            if ev > threshold:
+            if probs[j] >= min_prob and ev > threshold:
                 picks.append(
                     {
                         "kind": kind,
@@ -32,6 +48,40 @@ def find_picks(probs_by_kind, odds, threshold=1.05, stake_yen=100, max_picks=3):
                 )
     picks.sort(key=lambda p: -p["ev"])
     return picks[:max_picks]
+
+
+def fit_notifier(train):
+    """通知ルールが使う締切前モデルを、train（対象日より前のレース）で学習する。"""
+    return fit(train, 100, blind=True)
+
+
+def race_picks(model, race, odds):
+    """通知ルールで選んだ1レース分の買い目。通知と ev の検証が同じ買い目になるよう、どちらもこれを使う。"""
+    orders = model.orders([race])
+    return find_picks({kind: ticket_probs(orders, kind)[0] for kind in KINDS}, odds)
+
+
+def notifier(model, entries, send):
+    """締切前オッズを受け取り、通知ルールの買い目があれば send(本文) へ渡す関数を返す。
+
+    entries は番組表の (場, レース) → 艇番 → (成績, 年齢, 今節成績)。6艇そろわないレースは通知しない。
+    """
+
+    def on_odds(day, venue, no, odds, scheduled_deadline, page_deadline):
+        try:
+            info = entries.get((venue, no), {})
+            if len(info) != 6:
+                return
+            racers, ages, series = zip(*(info[b] for b in range(1, 7)))
+            race = Race(day[2:], venue, no, racers, (None,) * 6, 0, 0, (), frozenset(), {}, ages, series)
+            picks = race_picks(model, race, odds)
+            if picks:
+                send(format_message(day, venue, no, picks, scheduled_deadline, page_deadline))
+        except Exception as err:  # noqa: BLE001 - 通知の失敗でオッズの記録を止めない
+            reason = f"{type(err).__name__}: {' '.join(str(err).split())}"
+            print(f"notify error {day} v{venue:02d} {no}R: {reason}", flush=True)
+
+    return on_odds
 
 
 def format_message(day, venue, no, picks, scheduled_deadline=None, page_deadline=None):

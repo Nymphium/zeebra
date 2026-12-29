@@ -10,11 +10,11 @@ from pathlib import Path
 import numpy as np
 
 from zeebra import bets
-from zeebra.ev import evaluate_ev, load_odds
+from zeebra.ev import evaluate, load_odds, summarize
 from zeebra.model import fit, log_loss
-from zeebra.notify import find_picks, format_message, send_discord
+from zeebra.notify import fit_notifier, notifier, send_discord
 from zeebra.odds import fetch_odds
-from zeebra.races import Race, _program, load
+from zeebra.races import _program, load
 from zeebra.schedule import JST, load_program, parse_schedule, run_schedule
 from zeebra.tickets import TICKETS, ticket_probs
 
@@ -119,67 +119,40 @@ def ev_backtest():
     odds_map = load_odds(DATA / "odds")
     if not odds_map:
         sys.exit("data/odds/ にオッズ記録がありません。先に record で記録してください。")
-    races = load(DATA)
-    odds_days = {day for day, _, _ in odds_map}
-    cutoff = min(odds_days)
-    train = [r for r in races if r.day < cutoff]
-    target = [r for r in races if (r.day, r.venue, r.no) in odds_map]
-    if not train or not target:
-        sys.exit(f"突合できるデータが不足しています（学習 {len(train)}R / 対象 {len(target)}R）。")
-    model = fit(train, 100)
-    orders = model.orders(target)
-    print(f"学習 {len(train)}レース / 評価（オッズ突合済み） {len(target)}レース")
-    print("\n| 券種 | 閾値 | 購入点数 | 的中R | 回収率 |\n|---|---|---|---|---|")
-    for kind in ("単勝", "複勝", "2連単", "2連複"):
-        probs = ticket_probs(orders, kind)
-        for threshold in (0.95, 1.0, 1.05, 1.1, 1.2):
-            r = evaluate_ev(target, probs, kind, odds_map, threshold)
-            if r["bets"]:
-                print(f"| {kind} | {threshold:.2f} | {r['bets']} | {r['hits']} | {r['roi']:.1%} ±{r['margin']:.1%} |")
+    by_day = evaluate(load(DATA), odds_map)
+    settled = sum(map(len, by_day.values()))
+    if not settled:
+        sys.exit(
+            f"オッズ記録 {len(odds_map)}レースに、成績と突き合わせられるレースがありません。fetch で成績を取得してください。"
+        )
+    print(f"通知ルールの買い目を精算（オッズ記録 {len(odds_map)}レース中、成績のある {settled}レース）")
+    print("\n| 日 | 購入点数 | 的中点数 | 購入額 | 払戻額 | 回収率 |\n|---|---|---|---|---|---|")
+    total = [row for rows in by_day.values() for row in rows]
+    for name, rows in [*by_day.items(), ("合計", total)]:
+        r = summarize(rows)
+        roi = f"{r['roi']:.1%} ±{r['margin']:.1%}" if r["cost"] else "-"
+        print(f"| {name} | {r['bets']} | {r['hits']} | {r['cost']} | {r['back']} | {roi} |")
+
+
+def _make_on_odds(day, program_text, webhook):
+    """締切前オッズごとに買い目を通知する関数。Webhook が未設定か、通知用モデルを準備できなければ None。"""
+    if not webhook:
+        return None
+    try:
+        train = [r for r in load(DATA) if r.day < day[2:]]
+        if not train:
+            raise ValueError(f"{day} より前の成績が {DATA}/ にありません")
+        return notifier(fit_notifier(train), _program(program_text), lambda text: send_discord(webhook, text))
+    except Exception as err:  # noqa: BLE001 - 通知用モデルの準備に失敗しても、取り直せない当日のオッズは記録する
+        print(f"notify disabled: {type(err).__name__}: {' '.join(str(err).split())}", flush=True)
+        return None
 
 
 def record(day, lead_minutes=5):
     program_text = load_program(day, DATA)
     races = parse_schedule(program_text, day)
-    webhook = os.environ.get("DISCORD_WEBHOOK_URL", "")
-    fetcher = fetch_odds
-    if webhook:
-        entries = _program(program_text)
-        cutoff = day[2:] if len(day) == 8 else day
-        train = [r for r in load(DATA) if r.day < cutoff]
-        if train:
-            model = fit(train, 100)
-
-            def on_odds(r_day, venue, no, odds, scheduled_deadline, page_deadline):
-                info = entries.get((venue, no), {})
-                if len(info) != 6:
-                    return
-                race = Race(
-                    r_day[2:],
-                    venue,
-                    no,
-                    tuple(info[b][0] for b in range(1, 7)),
-                    (None,) * 6,
-                    0,
-                    0,
-                    (),
-                    frozenset(),
-                    {},
-                    tuple(info[b][1] for b in range(1, 7)),
-                    tuple(info[b][2] for b in range(1, 7)),
-                )
-                orders = model.orders([race])
-                probs_by_kind = {k: ticket_probs(orders, k)[0] for k in ("単勝", "複勝", "2連単", "2連複")}
-                picks = find_picks(probs_by_kind, odds)
-                if picks:
-                    send_discord(webhook, format_message(r_day, venue, no, picks, scheduled_deadline, page_deadline))
-
-            def fetcher(r_day, venue, no, out_dir, scheduled_deadline=None):
-                return fetch_odds(
-                    r_day, venue, no, out_dir=out_dir, scheduled_deadline=scheduled_deadline, on_odds=on_odds
-                )
-
-    run_schedule(races, DATA / "odds", lead_minutes=lead_minutes, fetch=fetcher)
+    on_odds = _make_on_odds(day, program_text, os.environ.get("DISCORD_WEBHOOK_URL", ""))
+    run_schedule(races, DATA / "odds", lead_minutes=lead_minutes, on_odds=on_odds)
 
 
 if __name__ == "__main__":

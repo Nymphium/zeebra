@@ -1,10 +1,31 @@
 """期待値候補の抽出と Discord 通知メッセージ生成を検証する。"""
 
 import json
+from dataclasses import replace
 
 import numpy as np
+from test_model import simulate
+from test_races import PROGRAM
 
-from zeebra.notify import find_picks, format_message, send_discord
+import zeebra.__main__ as main
+from zeebra.notify import find_picks, fit_notifier, format_message, notifier, send_discord
+from zeebra.races import _program
+from zeebra.tickets import order_probs
+
+ENTRIES = _program(PROGRAM)  # 24場1Rの6艇
+
+
+class FixedModel:
+    """どのレースにも同じ1着確率を返すモデル。単勝の的中確率は1着確率そのもの。"""
+
+    def __init__(self, win):
+        self.win = np.array([win])
+
+    def orders(self, races):
+        return order_probs(np.repeat(self.win, len(races), axis=0))
+
+
+MODEL = FixedModel([0.5, 0.2, 0.09, 0.09, 0.06, 0.06])
 
 
 def test_閾値を超える買い目を期待値順に上限件数まで返す():
@@ -22,6 +43,12 @@ def test_閾値を超える買い目を期待値順に上限件数まで返す()
         ("複勝", "2", 100),
     ]
     assert np.isclose(picks[0]["ev"], 1.2)
+
+
+def test_的中確率が10パーセントに満たない買い目は期待値が高くても選ばない():
+    probs_by_kind = {"単勝": np.array([0.55, 0.10, 0.09, 0.09, 0.09, 0.08])}
+    odds = {"単勝": {"1": 2.0, "2": 11.0, "3": 50.0}}  # EV は 1: 1.10, 2: 1.10, 3: 4.50
+    assert {p["ticket"] for p in find_picks(probs_by_kind, odds)} == {"1", "2"}
 
 
 def test_通知メッセージに金額と根拠を含める():
@@ -58,3 +85,87 @@ def test_webhookにJSONをPOSTする():
     assert send_discord("https://example.com/hook", "test msg", opener=fake_open) is True
     assert captured["url"] == "https://example.com/hook"
     assert captured["body"] == {"content": "test msg"}
+
+
+def test_締切前オッズを受け取ると通知ルールの買い目を送る():
+    sent = []
+    on_odds = notifier(MODEL, ENTRIES, sent.append)
+    # 1号艇 0.5×3.0=1.50 → 送る / 2号艇 0.2×4.0=0.80 → 期待値不足 / 3号艇 0.09×30=2.70 → 確率10%未満
+    odds = {"単勝": {"1": 3.0, "2": 4.0, "3": 30.0}}
+    on_odds("20261230", 24, 1, odds, "2026-12-30T15:17:00+09:00", "15:17")
+    [text] = sent
+    assert text.splitlines() == [
+        "[zeebra 検証用] 20261230 24場 1R（締切 15:17 / 展示・風波なし）",
+        "- 単勝 1: 100円（確率 50.0% / オッズ 3.00 / EV 1.50）",
+    ]
+
+
+def test_買い目がないレースと番組表にないレースは送らない():
+    sent = []
+    on_odds = notifier(MODEL, ENTRIES, sent.append)
+    on_odds("20261230", 24, 1, {"単勝": {"1": 2.0}}, None, None)  # 0.5×2.0=1.00 は閾値以下
+    on_odds("20261230", 1, 1, {"単勝": {"1": 3.0}}, None, None)  # 1場は番組表にない
+    assert sent == []
+
+
+def test_送信に失敗しても例外を外へ出さず理由を1行出力する(capsys):
+    def fail(text):
+        raise OSError("接続できません")
+
+    notifier(MODEL, ENTRIES, fail)("20261230", 24, 1, {"単勝": {"1": 3.0}}, None, None)
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1
+    assert "接続できません" in out
+
+
+def test_通知の買い目は学習データの展示タイムと風と波に左右されない():
+    races, _ = simulate(300, 1.0, 1.0)
+    other = [replace(r, exhibition=r.exhibition[::-1], wind=9, wave=9) for r in races]
+    odds = {"単勝": {str(b): 10.0 for b in range(1, 7)}}  # 1着確率が最大の艇は 1/6 以上なので必ず買い目になる
+    a, b = [], []
+    notifier(fit_notifier(races), ENTRIES, a.append)("20261230", 24, 1, odds, None, "15:17")
+    notifier(fit_notifier(other), ENTRIES, b.append)("20261230", 24, 1, odds, None, "15:17")
+    assert a and a == b
+
+
+def _record(monkeypatch, load, webhook="https://example.com/hook"):
+    """record を、番組表・成績・スケジュール実行を差し替えて動かし、run_schedule に渡った on_odds を返す。"""
+    calls = []
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", webhook)
+    monkeypatch.setattr(main, "load_program", lambda day, data: PROGRAM)
+    monkeypatch.setattr(main, "load", load)
+    monkeypatch.setattr(main, "run_schedule", lambda races, out_dir, **kwargs: calls.append((races, kwargs)))
+    main.record("20261230")
+    [(races, kwargs)] = calls
+    assert [(r.venue, r.no) for r in races] == [(24, 1)]
+    assert set(kwargs) == {"lead_minutes", "on_odds"}
+    return kwargs["on_odds"]
+
+
+def test_recordは当日より前の成績で学習し_買い目をWebhookへ送る(monkeypatch):
+    days, trained, sent = ["261228", "261229", "261230", "261231"], [], []
+    monkeypatch.setattr(main, "fit_notifier", lambda train: trained.append([r.day for r in train]) or MODEL)
+    monkeypatch.setattr(main, "send_discord", lambda url, text: sent.append((url, text)))
+    on_odds = _record(monkeypatch, lambda data: [replace(simulate(1, 1.0, 1.0)[0][0], day=d) for d in days])
+    on_odds("20261230", 24, 1, {"単勝": {"1": 3.0}}, None, "15:17")
+    assert trained == [["261228", "261229"]]
+    [(url, text)] = sent
+    assert url == "https://example.com/hook"
+    assert "20261230 24場 1R" in text and "単勝 1: 100円" in text
+
+
+def test_recordは通知用モデルを準備できなくても通知なしで記録を続ける(monkeypatch, capsys):
+    def broken(data):
+        raise RuntimeError("成績ファイルが\n壊れています")
+
+    assert _record(monkeypatch, broken) is None
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1
+    assert "成績ファイルが 壊れています" in out
+
+
+def test_recordはWebhookが未設定なら学習せずに記録だけする(monkeypatch):
+    def unused(data):
+        raise AssertionError("学習用の成績を読んではいけない")
+
+    assert _record(monkeypatch, unused, webhook="") is None

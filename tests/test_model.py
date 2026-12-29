@@ -1,5 +1,6 @@
 """真の確率を決めて作った模擬レースで、学習が確率を復元できるかを確かめる。"""
 
+import warnings
 from dataclasses import replace
 
 import numpy as np
@@ -55,3 +56,16 @@ def test_展示タイムが欠けていても予測できる():
     model = fit(races[:200], l2=1.0)
     p = model.win([replace(races[0], exhibition=(None, *races[0].exhibition[1:]))])
     assert np.isclose(p.sum(), 1)
+
+
+def test_締切前モデルは学習でも予測でも展示タイムと風と波に左右されない():
+    races, _ = simulate(300, 1.0, 1.0)
+    other = [replace(r, exhibition=r.exhibition[::-1], wind=9, wave=9) for r in races]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # 全艇の展示タイムが欠けても、警告の出る計算をしない
+        p = fit(races[:200], l2=1.0, blind=True).win(races[200:])
+        q = fit(other[:200], l2=1.0, blind=True).win(other[200:])
+    assert np.array_equal(p, q)
+    assert np.allclose(p.sum(1), 1)
+    # 伏せないモデルは、同じ入れ替えで予測が変わる
+    assert not np.allclose(fit(races[:200], l2=1.0).win(races[200:]), fit(other[:200], l2=1.0).win(other[200:]))
