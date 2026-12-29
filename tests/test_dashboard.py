@@ -2,7 +2,7 @@
 
 import importlib
 import json
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -1057,3 +1057,210 @@ def test_ML精度推移タブに読み方講座expanderが描画されmagicダ�
     for tab in at.tabs:
         if tab.label != "ML精度推移":
             assert not any(e.label == "サルでもわかる読み方講座（専門用語なし）" for e in tab.expander)
+
+
+def _touch_lzh(directory, prefix, day, content=b"lzh"):
+    (directory / f"{prefix}{day:%y%m%d}.lzh").write_bytes(content)
+
+
+def test_アーカイブ集計は連続データで期間と月数を返し欠損ゼロと判定する(tmp_path):
+    from zeebra.dashboard import _summarize_archive
+
+    start = date(2026, 11, 1)
+    for offset in range(30):
+        day = start + timedelta(days=offset)
+        _touch_lzh(tmp_path, "k", day)
+        _touch_lzh(tmp_path, "b", day)
+
+    summary = _summarize_archive(tmp_path, today=date(2026, 12, 1))
+    assert len(summary["k_days"]) == 30
+    assert len(summary["b_days"]) == 30
+    assert summary["k_days"][0] == date(2026, 11, 1)
+    assert summary["k_days"][-1] == date(2026, 11, 30)
+    assert summary["span_days"] == 30
+    assert summary["months"] == pytest.approx(30 / 30.4375)
+    assert summary["start_day"] == "2026-11-01"
+    assert summary["end_day"] == "2026-11-30"
+    assert summary["missing_k_in_span"] == 0
+    assert summary["unpaired_k"] == 0
+    assert summary["unpaired_b_past"] == 0
+    assert summary["has_today_program"] is False
+
+
+def test_アーカイブ集計は当日番組表だけbが1件多くても欠損扱いしない(tmp_path):
+    from zeebra.dashboard import _summarize_archive
+
+    today = date(2026, 12, 30)
+    for offset in (3, 2, 1):
+        day = today - timedelta(days=offset)
+        _touch_lzh(tmp_path, "k", day)
+        _touch_lzh(tmp_path, "b", day)
+    _touch_lzh(tmp_path, "b", today)
+
+    summary = _summarize_archive(tmp_path, today=today)
+    assert summary["span_days"] == 3
+    assert len(summary["b_days"]) == 4
+    assert summary["missing_k_in_span"] == 0
+    assert summary["unpaired_k"] == 0
+    assert summary["unpaired_b_past"] == 0
+    assert summary["has_today_program"] is True
+
+
+def test_アーカイブ集計は期間内欠損と片方のみと空ファイルと不正ファイル名を正しく扱う(tmp_path):
+    from zeebra.dashboard import _summarize_archive
+
+    today = date(2026, 12, 10)
+    # 12/01: k/b 揃い
+    _touch_lzh(tmp_path, "k", date(2026, 12, 1))
+    _touch_lzh(tmp_path, "b", date(2026, 12, 1))
+    # 12/02: k 欠損（0バイトの k は無効扱い）・b はある -> missing_k_in_span + unpaired_b_past
+    _touch_lzh(tmp_path, "k", date(2026, 12, 2), content=b"")
+    _touch_lzh(tmp_path, "b", date(2026, 12, 2))
+    # 12/03: k/b 両方欠損 -> missing_k_in_span
+    # 12/04: k のみ（b は 0 バイト） -> unpaired_k
+    _touch_lzh(tmp_path, "k", date(2026, 12, 4))
+    _touch_lzh(tmp_path, "b", date(2026, 12, 4), content=b"")
+    # 12/05: k/b 揃い
+    _touch_lzh(tmp_path, "k", date(2026, 12, 5))
+    _touch_lzh(tmp_path, "b", date(2026, 12, 5))
+    # 12/09 (過去日): b のみ -> unpaired_b_past
+    _touch_lzh(tmp_path, "b", date(2026, 12, 9))
+    # 不正ファイル名は無視
+    (tmp_path / "k_backup.lzh").write_bytes(b"lzh")
+    (tmp_path / "b260230.lzh").write_bytes(b"lzh")
+
+    summary = _summarize_archive(tmp_path, today=today)
+    assert summary["k_days"] == [date(2026, 12, 1), date(2026, 12, 4), date(2026, 12, 5)]
+    assert summary["b_days"] == [date(2026, 12, 1), date(2026, 12, 2), date(2026, 12, 5), date(2026, 12, 9)]
+    assert summary["span_days"] == 3
+    assert summary["start_day"] == "2026-12-01"
+    assert summary["end_day"] == "2026-12-05"
+    assert summary["missing_k_in_span"] == 2
+    assert summary["unpaired_k"] == 1
+    assert summary["unpaired_b_past"] == 2
+    assert summary["has_today_program"] is False
+
+
+def test_アーカイブ集計は空ディレクトリでもエラーなくゼロを返す(tmp_path):
+    from zeebra.dashboard import _summarize_archive
+
+    summary = _summarize_archive(tmp_path, today=date(2026, 12, 30))
+    assert summary == {
+        "k_days": [],
+        "b_days": [],
+        "span_days": 0,
+        "months": 0.0,
+        "start_day": None,
+        "end_day": None,
+        "missing_k_in_span": 0,
+        "unpaired_k": 0,
+        "unpaired_b_past": 0,
+        "has_today_program": False,
+    }
+
+
+def test_運用ログタブは判断に使える4KPIとファイル数キャプションを描画しmagicダンプを出さない(tmp_path, monkeypatch):
+    today = datetime.now(JST).date()
+    start = today - timedelta(days=30)
+    for offset in range(30):
+        day = start + timedelta(days=offset)
+        _touch_lzh(tmp_path, "k", day)
+        _touch_lzh(tmp_path, "b", day)
+    _touch_lzh(tmp_path, "b", today)
+
+    metrics_dir = tmp_path / "metrics"
+    _write_jsonl(metrics_dir / "daily.jsonl", [_sample_daily_row(day=(today - timedelta(days=1)).strftime("%y%m%d"))])
+    _write_jsonl(metrics_dir / "picks.jsonl", _sample_picks("live") + _sample_picks("ev"))
+    (metrics_dir / "status.json").write_text(
+        json.dumps(
+            {
+                "last_sync_at": f"{today.isoformat()}T07:30:00+09:00",
+                "total_result_days": 30,
+                "latest_result_day": (today - timedelta(days=1)).strftime("%y%m%d"),
+                "evaluated_days": 1,
+                "odds_races": 300,
+                "prediction_races": 25,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr("zeebra.races._extract", lambda _path: "")
+    monkeypatch.setattr("zeebra.venue_info.parse_meetings", lambda _text, _day: ({}, []))
+
+    at = AppTest.from_file(APP_PATH).run(timeout=15)
+    assert not at.exception
+    assert not at.help
+    all_texts = [m.value for m in at.markdown] + [c.value for c in at.caption] + [t.value for t in at.text]
+    assert all("DeltaGenerator" not in text for text in all_texts)
+
+    ops_tab = next(t for t in at.tabs if t.label == "運用・ログ")
+    ops_metrics = {m.label: m for m in ops_tab.metric}
+    gray = ops_metrics["学習データ期間"].proto.MetricColor.GRAY
+
+    assert ops_metrics["学習データ期間"].value == f"約{30 / 30.4375:.1f}ヶ月分"
+    assert (
+        ops_metrics["学習データ期間"].delta == f"{start.isoformat()}〜{(today - timedelta(days=1)).isoformat()}（30日）"
+    )
+    assert ops_metrics["学習データ期間"].color == gray
+
+    assert ops_metrics["成績 / 番組表の欠損"].value == "0 日"
+    assert ops_metrics["成績 / 番組表の欠損"].delta == "欠損なし / 本日番組表あり"
+    assert ops_metrics["成績 / 番組表の欠損"].color == gray
+    assert not ops_tab.warning
+
+    assert ops_metrics["オッズ記録済R"].value == "300 R"
+    assert ops_metrics["オッズ記録済R"].delta == "EV検証目安 1,500R の 20.0%"
+    assert ops_metrics["オッズ記録済R"].color == gray
+
+    assert ops_metrics["ライブ予測記録済R"].value == "25 R"
+    assert ops_metrics["ライブ予測記録済R"].delta == "結果突合済 10 R"
+    assert ops_metrics["ライブ予測記録済R"].color == gray
+
+    assert any("ファイル数: 成績 k 30件 / 番組表 b 31件（当日分含む）" in c.value for c in ops_tab.caption)
+
+
+def test_運用ログタブは欠損があるとき警告と内訳を出し空データのときはなしを表示する(tmp_path, monkeypatch):
+    today = datetime.now(JST).date()
+    # 欠損ありケース: 3日前 k/b あり、2日前 b のみ（k 欠損）、1日前 k のみ（b 欠損）
+    _touch_lzh(tmp_path, "k", today - timedelta(days=3))
+    _touch_lzh(tmp_path, "b", today - timedelta(days=3))
+    _touch_lzh(tmp_path, "b", today - timedelta(days=2))
+    _touch_lzh(tmp_path, "k", today - timedelta(days=1))
+
+    monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
+    at = AppTest.from_file(APP_PATH).run(timeout=15)
+    assert not at.exception
+    assert not at.help
+
+    ops_tab = next(t for t in at.tabs if t.label == "運用・ログ")
+    ops_metrics = {m.label: m for m in ops_tab.metric}
+    red = ops_metrics["成績 / 番組表の欠損"].proto.MetricColor.RED
+
+    # 問題日は 2日前 と 1日前 の計 2 日（重複カウントしない）
+    assert ops_metrics["成績 / 番組表の欠損"].value == "2 日"
+    assert ops_metrics["成績 / 番組表の欠損"].color == red
+    assert "本日番組表なし" in ops_metrics["成績 / 番組表の欠損"].delta
+    assert len(ops_tab.warning) == 1
+    warn_text = ops_tab.warning[0].value
+    assert "期間内欠損 k 1日" in warn_text
+    assert "片方のみ 2日" in warn_text
+    assert "本日番組表なし" in warn_text
+    assert any(
+        "ファイル数: 成績 k 2件 / 番組表 b 2件" in c.value and "当日分含む" not in c.value for c in ops_tab.caption
+    )
+
+    # 空データケース
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    monkeypatch.setenv("ZEEBRA_DATA_DIR", str(empty_dir))
+    at_empty = AppTest.from_file(APP_PATH).run(timeout=15)
+    assert not at_empty.exception
+    assert not at_empty.help
+    empty_ops = next(t for t in at_empty.tabs if t.label == "運用・ログ")
+    empty_metrics = {m.label: m for m in empty_ops.metric}
+    assert empty_metrics["学習データ期間"].value == "なし"
+    assert empty_metrics["学習データ期間"].delta == "0日"
+    assert empty_metrics["成績 / 番組表の欠損"].value == "0 日"
+    assert not empty_ops.warning

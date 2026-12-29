@@ -7,8 +7,9 @@
 import html
 import json
 import os
+import re
 import subprocess
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 import altair as alt
@@ -1063,12 +1064,142 @@ def _render_ev(daily_rows, df, picks_rows):
         st.dataframe(show_picks, hide_index=True, width="stretch")
 
 
+_ARCHIVE_NAME_RE = re.compile(r"^([kb])(\d{6})\.lzh$")
+_EV_TARGET_RACES = 1500
+
+
+def _summarize_archive(data_dir, today=None):
+    """data_dir の k*.lzh / b*.lzh をファイル名とサイズだけから集計する（中身は展開しない）。"""
+    base = Path(data_dir)
+    if today is None:
+        today_date = datetime.now(JST).date()
+    elif isinstance(today, datetime):
+        today_date = today.date()
+    else:
+        today_date = today
+
+    k_set = set()
+    b_set = set()
+    if base.exists():
+        for path in base.iterdir():
+            match = _ARCHIVE_NAME_RE.match(path.name)
+            if not match:
+                continue
+            try:
+                if not path.is_file() or path.stat().st_size <= 0:
+                    continue
+            except OSError:
+                continue
+            yymmdd = match.group(2)
+            try:
+                day = date(2000 + int(yymmdd[:2]), int(yymmdd[2:4]), int(yymmdd[4:6]))
+            except ValueError:
+                continue
+            if match.group(1) == "k":
+                k_set.add(day)
+            else:
+                b_set.add(day)
+
+    k_days = sorted(k_set)
+    b_days = sorted(b_set)
+    span_days = len(k_days)
+    months = span_days / 30.4375
+    if k_days:
+        start_day = k_days[0].isoformat()
+        end_day = k_days[-1].isoformat()
+        missing_k_in_span = (k_days[-1] - k_days[0]).days + 1 - span_days
+    else:
+        start_day = None
+        end_day = None
+        missing_k_in_span = 0
+
+    unpaired_k = len(k_set - b_set)
+    unpaired_b_past = sum(1 for d in b_set - k_set if d < today_date)
+    has_today_program = today_date in b_set
+
+    return {
+        "k_days": k_days,
+        "b_days": b_days,
+        "span_days": span_days,
+        "months": months,
+        "start_day": start_day,
+        "end_day": end_day,
+        "missing_k_in_span": missing_k_in_span,
+        "unpaired_k": unpaired_k,
+        "unpaired_b_past": unpaired_b_past,
+        "has_today_program": has_today_program,
+    }
+
+
 def _render_ops(data_dir, status, df):
+    today = datetime.now(JST).date()
+    archive = _summarize_archive(data_dir, today)
+
+    k_days = archive["k_days"]
+    b_days = archive["b_days"]
+    span_days = archive["span_days"]
+    if span_days > 0:
+        span_value = f"約{archive['months']:.1f}ヶ月分"
+        span_delta = f"{archive['start_day']}〜{archive['end_day']}（{span_days}日）"
+    else:
+        span_value = "なし"
+        span_delta = "0日"
+
+    k_set = set(k_days)
+    b_set = set(b_days)
+    if k_days:
+        first_k, last_k = k_days[0], k_days[-1]
+        overlap = sum(1 for d in b_set - k_set if first_k <= d <= last_k and d < today)
+    else:
+        overlap = 0
+    missing_total = archive["missing_k_in_span"] + archive["unpaired_k"] + archive["unpaired_b_past"] - overlap
+
+    today_program_label = "本日番組表あり" if archive["has_today_program"] else "本日番組表なし"
+    if missing_total > 0:
+        missing_delta = f"要確認 / {today_program_label}"
+        missing_delta_color = "inverse"
+    else:
+        missing_delta = f"欠損なし / {today_program_label}"
+        missing_delta_color = "off"
+
+    odds_races = int(status.get("odds_races") or 0)
+    odds_pct = odds_races / _EV_TARGET_RACES
+    pred_races = int(status.get("prediction_races") or 0)
+    live_matched = int(df["live_races"].sum()) if not df.empty and "live_races" in df.columns else 0
+
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("成績ファイル (k*.lzh)", len(list(data_dir.glob("k*.lzh"))))
-    c2.metric("番組表 (b*.lzh)", len(list(data_dir.glob("b*.lzh"))))
-    c3.metric("オッズ記録済R", status.get("odds_races", 0))
-    c4.metric("ライブ予測記録済R", status.get("prediction_races", 0))
+    c1.metric("学習データ期間", span_value, delta=span_delta, delta_color="off")
+    c2.metric(
+        "成績 / 番組表の欠損",
+        f"{missing_total} 日",
+        delta=missing_delta,
+        delta_color=missing_delta_color,
+        delta_arrow="off",
+    )
+    c3.metric(
+        "オッズ記録済R",
+        f"{odds_races:,} R",
+        delta=f"EV検証目安 {_EV_TARGET_RACES:,}R の {odds_pct:.1%}",
+        delta_color="off",
+    )
+    c4.metric(
+        "ライブ予測記録済R",
+        f"{pred_races:,} R",
+        delta=f"結果突合済 {live_matched:,} R",
+        delta_color="off",
+    )
+
+    if missing_total > 0:
+        unpaired_total = archive["unpaired_k"] + archive["unpaired_b_past"]
+        st.warning(
+            f"成績・番組表に欠損があります（計 {missing_total} 日）: "
+            f"期間内欠損 k {archive['missing_k_in_span']}日 / "
+            f"片方のみ {unpaired_total}日（kのみ {archive['unpaired_k']}日・過去bのみ {archive['unpaired_b_past']}日） / "
+            f"{today_program_label}"
+        )
+
+    b_suffix = "（当日分含む）" if archive["has_today_program"] else ""
+    st.caption(f"ファイル数: 成績 k {len(k_days):,}件 / 番組表 b {len(b_days):,}件{b_suffix}")
 
     if status:
         st.subheader("最終同期ステータス")
