@@ -63,9 +63,9 @@ def test_早すぎる行と締切後の行はデフォルトで読み込みか�
         scheduled_deadline="2026-12-30T15:17:00+09:00",
         page_deadline="16:28",
     )
-    # 壊れた行が混じっても読み飛ばせる
+    # 壊れた行や dict 以外の JSON 行が混じっても読み飛ばせる
     with (tmp_path / "20261230.jsonl").open("a", encoding="utf-8") as f:
-        f.write("{broken\n")
+        f.write("{broken\nnull\n123\n[]\n")
 
     loaded = load_predictions(tmp_path)
     assert list(loaded) == [("261230", 24, 1)]

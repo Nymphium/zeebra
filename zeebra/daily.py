@@ -1,6 +1,7 @@
 """日次の結果取得・予測精度評価・キャッシュ保存をまとめて扱う。"""
 
 import json
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -9,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from zeebra.ev import load_odds, settle_picks, summarize
+from zeebra.ev import load_odds, summarize
 from zeebra.model import log_loss
 from zeebra.notify import KINDS, fit_notifier, race_picks
 from zeebra.predictions import load_predictions
@@ -21,12 +22,23 @@ CALIBRATION_EDGES = ((0.0, 0.4), (0.4, 0.5), (0.5, 0.6), (0.6, 0.7), (0.7, 0.8),
 _ORDER_INDEX = {order: i for i, order in enumerate(ORDERS)}
 
 
-def _atomic_write_text(path, text):
+def _atomic_write_bytes(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(data)
+        tmp_path.replace(path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_text(path, text):
+    _atomic_write_bytes(path, text.encode("utf-8"))
 
 
 def _write_jsonl(path, rows):
@@ -45,9 +57,11 @@ def load_jsonl(path):
             if not line.strip():
                 continue
             try:
-                out.append(json.loads(line))
+                row = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if isinstance(row, dict):
+                out.append(row)
     return out
 
 
@@ -71,11 +85,10 @@ def fetch_recent(days, data_dir=Path("data"), today=None, opener=urllib.request.
                     body = response.read()
                 if not body:
                     missing.append(name)
-                    continue
-                path.write_bytes(body)
-                downloaded.append(name)
-                print(name, flush=True)
-                sleep(1)
+                else:
+                    _atomic_write_bytes(path, body)
+                    downloaded.append(name)
+                    print(name, flush=True)
             except urllib.error.HTTPError as err:
                 if err.code == 404:
                     missing.append(name)
@@ -87,6 +100,7 @@ def fetch_recent(days, data_dir=Path("data"), today=None, opener=urllib.request.
                 msg = f"{type(err).__name__}: {' '.join(str(err).split())}"
                 errors.append(f"{name}: {msg}")
                 print(f"error {name}: {msg}", flush=True)
+            sleep(1)
     return {"downloaded": downloaded, "missing": missing, "errors": errors}
 
 
@@ -123,15 +137,21 @@ def _order_log_loss(orders, races):
 
 
 def _pick_rows(day, race, picks, source):
+    """1レース分の買い目を精算し、買い目ごとの記録リストを返す。
+
+    返還艇を含む買い目は購入額が戻るだけで、的中には数えない。
+    shortcut: 特払い(的中者なし)は払戻0とみなす。ev.settle_picks と同じ扱い。
+    """
     rows = []
     for pick in picks:
         ticket = tuple(map(int, pick["ticket"].split("-")))
         is_void = bool(race.void.intersection(ticket))
+        yen = int(pick["yen"])
         payout_per_100 = race.payouts.get(pick["kind"], {}).get(ticket, 0)
         if is_void:
-            hit, back = False, int(pick["yen"])
+            hit, back = False, yen
         elif payout_per_100:
-            hit, back = True, payout_per_100 * int(pick["yen"]) // 100
+            hit, back = True, payout_per_100 * yen // 100
         else:
             hit, back = False, 0
         rows.append(
@@ -142,7 +162,7 @@ def _pick_rows(day, race, picks, source):
                 "no": race.no,
                 "kind": pick["kind"],
                 "ticket": pick["ticket"],
-                "yen": int(pick["yen"]),
+                "yen": yen,
                 "prob": round(float(pick["prob"]), 6),
                 "odds": float(pick["odds"]),
                 "ev": round(float(pick["ev"]), 4),
@@ -150,10 +170,19 @@ def _pick_rows(day, race, picks, source):
                 "void": is_void,
                 "hit": hit,
                 "back": back,
-                "profit": back - int(pick["yen"]),
+                "profit": back - yen,
             }
         )
     return rows
+
+
+def _race_totals(rows):
+    return (
+        len(rows),
+        sum(int(r["hit"]) for r in rows),
+        sum(r["yen"] for r in rows),
+        sum(r["back"] for r in rows),
+    )
 
 
 def _empty_by_kind():
@@ -186,10 +215,10 @@ def evaluate_day(day, model, day_races, lane_prior, odds_map=None, predictions=N
         if key not in odds_map:
             continue
         odds_races += 1
-        picks = race_picks(model, race, odds_map[key])
-        ev_rows.append(settle_picks(race, picks))
-        ev_picks.extend(_pick_rows(day, race, picks, "ev"))
-    ev_summary = summarize(ev_rows) if ev_rows else {"bets": 0, "hits": 0, "cost": 0, "back": 0, "roi": 0.0, "margin": 0.0}
+        rows = _pick_rows(day, race, race_picks(model, race, odds_map[key]), "ev")
+        ev_rows.append(_race_totals(rows))
+        ev_picks.extend(rows)
+    ev_summary = summarize(ev_rows)
 
     live_probs, live_hits, live_rows, live_picks = [], [], [], []
     for race in day_races:
@@ -201,13 +230,11 @@ def evaluate_day(day, model, day_races, lane_prior, odds_map=None, predictions=N
         if probs and len(probs) == 6:
             live_probs.append(probs)
             live_hits.append(race.order[0] - 1)
-        picks = pred.get("picks", [])
-        live_rows.append(settle_picks(race, picks))
-        live_picks.extend(_pick_rows(day, race, picks, "live"))
+        rows = _pick_rows(day, race, pred.get("picks", []), "live")
+        live_rows.append(_race_totals(rows))
+        live_picks.extend(rows)
 
-    live_summary = (
-        summarize(live_rows) if live_rows else {"bets": 0, "hits": 0, "cost": 0, "back": 0, "roi": 0.0, "margin": 0.0}
-    )
+    live_summary = summarize(live_rows)
     if live_probs:
         lp = np.clip(np.array(live_probs, dtype=float), 1e-12, 1.0)
         lp /= lp.sum(axis=1, keepdims=True)
@@ -241,32 +268,26 @@ def evaluate_day(day, model, day_races, lane_prior, odds_map=None, predictions=N
     return metric, ev_picks + live_picks
 
 
-def _target_days(all_days, existing, lookback_days, min_train_days, odds_map, predictions, force):
+def _target_days(all_days, by_day, existing, lookback_days, min_train_days, odds_map, predictions, force):
     if len(all_days) <= min_train_days:
         return []
     eligible = all_days[min_train_days:]
     if force:
         return eligible
     recent = set(eligible[-lookback_days:]) if lookback_days > 0 else set()
-    odds_counts = {}
-    for d, _, _ in odds_map:
-        odds_counts[d] = odds_counts.get(d, 0) + 1
-    pred_counts = {}
-    for d, _, _ in predictions:
-        pred_counts[d] = pred_counts.get(d, 0) + 1
 
     targets = []
     for day in eligible:
+        keys = [(r.day, r.venue, r.no) for r in by_day[day]]
+        odds_count = sum(1 for k in keys if k in odds_map)
+        pred_count = sum(1 for k in keys if predictions.get(k))
         prev = existing.get(day)
         if prev is None:
-            if day in recent or odds_counts.get(day, 0) > 0 or pred_counts.get(day, 0) > 0:
+            if day in recent or odds_count > 0 or pred_count > 0:
                 targets.append(day)
             continue
         # オッズ記録やライブ予測が後から増えた日は再計算する
-        if (
-            prev.get("odds_races", 0) != odds_counts.get(day, 0)
-            or prev.get("live_races", 0) != pred_counts.get(day, 0)
-        ):
+        if prev.get("odds_races", 0) != odds_count or prev.get("live_races", 0) != pred_count:
             targets.append(day)
     return targets
 
@@ -300,7 +321,11 @@ def update_daily_metrics(
     existing_metrics = {row["day"]: row for row in load_jsonl(daily_path) if "day" in row}
     existing_picks = load_jsonl(picks_path)
 
-    targets = _target_days(all_days, existing_metrics, lookback_days, min_train_days, odds_map, predictions, force)
+    if len(all_days) <= min_train_days:
+        print(f"skip evaluation: need >{min_train_days} result days (have {len(all_days)})", flush=True)
+    targets = _target_days(
+        all_days, by_day, existing_metrics, lookback_days, min_train_days, odds_map, predictions, force
+    )
     updated_picks_by_day = {}
     stamp = (now or datetime.now(JST)).isoformat(timespec="seconds")
 

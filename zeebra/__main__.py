@@ -1,4 +1,4 @@
-"""python -m zeebra fetch 日数 / daily [評価日数] / backtest / ev / odds YYYYMMDD 場 レース / record [YYYYMMDD] [分前]"""
+"""python -m zeebra fetch 日数 / daily [評価日数] [取得日数] / backtest / ev / odds YYYYMMDD 場 レース / record [YYYYMMDD] [分前]"""
 
 import os
 import sys
@@ -146,7 +146,7 @@ def _make_on_odds(day, program_text, webhook, lead_minutes=5):
         train_races = len(train)
         send = (lambda text: send_discord(webhook, text)) if webhook else None
 
-        def on_predict(r_day, venue, no, win, picks, scheduled_deadline, page_deadline, notified):
+        def on_predict(r_day, venue, no, win, picks, scheduled_deadline, page_deadline, notified, *, captured_at=None):
             save_prediction(
                 DATA / "predictions",
                 r_day,
@@ -156,6 +156,7 @@ def _make_on_odds(day, program_text, webhook, lead_minutes=5):
                 picks,
                 train_end_day=train_end_day,
                 train_races=train_races,
+                captured_at=captured_at,
                 scheduled_deadline=scheduled_deadline,
                 page_deadline=page_deadline,
                 notified=notified,
@@ -164,7 +165,7 @@ def _make_on_odds(day, program_text, webhook, lead_minutes=5):
 
         return notifier(model, _program(program_text), send, on_predict=on_predict)
     except Exception as err:  # noqa: BLE001 - 予測用モデルの準備に失敗しても、取り直せない当日のオッズは記録する
-        print(f"notify disabled: {type(err).__name__}: {' '.join(str(err).split())}", flush=True)
+        print(f"predict/notify disabled: {type(err).__name__}: {' '.join(str(err).split())}", flush=True)
         return None
 
 
@@ -175,16 +176,14 @@ def record(day, lead_minutes=5):
     run_schedule(races, DATA / "odds", lead_minutes=lead_minutes, on_odds=on_odds)
 
 
-if __name__ == "__main__":
-    match sys.argv[1:]:
+def _run_cli(argv):
+    match argv:
         case ["fetch", days]:
             fetch(int(days))
-        case ["daily"]:
-            daily()
-        case ["daily", lookback]:
-            daily(int(lookback))
-        case ["daily", lookback, fetch_days]:
-            daily(int(lookback), int(fetch_days))
+        case ["daily", *rest] if len(rest) <= 2:
+            status = daily(*map(int, rest))
+            if (status.get("fetch") or {}).get("errors"):
+                sys.exit(1)
         case ["backtest"]:
             backtest()
         case ["ev"]:
@@ -199,3 +198,7 @@ if __name__ == "__main__":
             record(day, int(lead))
         case _:
             sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    _run_cli(sys.argv[1:])

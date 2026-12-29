@@ -1,7 +1,8 @@
 [Unit]
 Description=zeebra pre-deadline odds recorder and live predictor
-After=network-online.target
-Wants=network-online.target
+After=zeebra-daily.service
+StartLimitIntervalSec=3600
+StartLimitBurst=3
 
 [Service]
 Type=simple
@@ -10,4 +11,7 @@ Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=-%h/.config/zeebra/env
 ExecStart=/usr/bin/uv run python -m zeebra record
 Restart=on-failure
-RestartSec=30
+RestartSec=60
+
+[Install]
+WantedBy=default.target

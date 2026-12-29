@@ -58,6 +58,8 @@ def load_predictions(directory, only_notifiable=True):
                     continue
                 try:
                     row = json.loads(line)
+                    if not isinstance(row, dict):
+                        continue
                     lead = int(row.get("lead_minutes", 5))
                     if only_notifiable and not notifiable(row, lead):
                         continue

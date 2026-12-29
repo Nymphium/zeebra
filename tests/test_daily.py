@@ -3,28 +3,28 @@
 import io
 import json
 import urllib.error
+from dataclasses import replace
 from datetime import date, datetime
+from pathlib import Path
 
 import numpy as np
 import pytest
 from test_model import simulate
+from test_notify import FixedModel
 
-from zeebra.daily import brier_score, calibration_bins, evaluate_day, fetch_recent, load_jsonl, update_daily_metrics
-from zeebra.predictions import save_prediction
+import zeebra.__main__ as main
+from zeebra.daily import (
+    _atomic_write_bytes,
+    brier_score,
+    calibration_bins,
+    evaluate_day,
+    fetch_recent,
+    load_jsonl,
+    update_daily_metrics,
+)
+from zeebra.predictions import load_predictions, save_prediction
 from zeebra.races import Race
 from zeebra.schedule import JST
-from zeebra.tickets import order_probs
-
-
-class _FixedModel:
-    def __init__(self, probs):
-        self._probs = np.array([probs], dtype=float)
-
-    def win(self, races):
-        return np.repeat(self._probs, len(races), axis=0)
-
-    def orders(self, races):
-        return order_probs(self.win(races))
 
 
 def _race(day, no=1, venue=24, order=(1, 2, 3), payouts=None):
@@ -32,8 +32,8 @@ def _race(day, no=1, venue=24, order=(1, 2, 3), payouts=None):
     return Race(day, venue, no, racers, (6.8,) * 6, 2, 2, order, frozenset(), payouts or {})
 
 
-def test_fetch_recentは404と通信エラーをスキップして取得を続ける(tmp_path):
-    requested = []
+def test_fetch_recentは404と通信エラーをスキップして取得を続け_毎回スリープし原子的に書き込む(tmp_path):
+    requested, sleeps = [], []
 
     class Resp:
         def __init__(self, body):
@@ -57,18 +57,30 @@ def test_fetch_recentは404と通信エラーをスキップして取得を続�
             raise TimeoutError("timed out")
         return Resp(b"lzh-bytes")
 
-    result = fetch_recent(2, data_dir=tmp_path, today=date(2026, 12, 30), opener=fake_open, sleep=lambda _: None)
+    result = fetch_recent(2, data_dir=tmp_path, today=date(2026, 12, 30), opener=fake_open, sleep=sleeps.append)
     assert requested == ["k261229.lzh", "b261229.lzh", "k261228.lzh", "b261228.lzh"]
+    assert sleeps == [1, 1, 1, 1]
     assert result["downloaded"] == ["k261228.lzh", "b261228.lzh"]
     assert result["missing"] == ["k261229.lzh"]
     assert len(result["errors"]) == 1
     assert not (tmp_path / "k261229.lzh").exists()
     assert (tmp_path / "k261228.lzh").read_bytes() == b"lzh-bytes"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["b261228.lzh", "k261228.lzh"]
+
+
+def test_atomic_write_bytesは置換に失敗しても一時ファイルと破損ファイルを残さない(tmp_path, monkeypatch):
+    target = tmp_path / "k261229.lzh"
+
+    def fail_replace(self, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(OSError, match="disk full"):
+        _atomic_write_bytes(target, b"partial")
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_Brierスコアとキャリブレーションの集計が正確である():
-    import numpy as np
-
     probs = np.array([[0.8, 0.1, 0.05, 0.05, 0.0, 0.0], [0.5, 0.5, 0.0, 0.0, 0.0, 0.0]])
     hit = np.array([0, 1])
     # 1行目: (0.2)^2 + 0.1^2 + 0.05^2 + 0.05^2 = 0.055 / 2行目: 0.5^2 + 0.5^2 = 0.5
@@ -79,14 +91,12 @@ def test_Brierスコアとキャリブレーションの集計が正確である
 
 
 def test_evaluate_dayはML精度とEV検証と保存済みライブ予測を別々に集計する():
-    model = _FixedModel([0.5, 0.2, 0.09, 0.09, 0.06, 0.06])
+    model = FixedModel([0.5, 0.2, 0.09, 0.09, 0.06, 0.06])
     day_races = [
         _race("261229", no=1, order=(1, 2, 3), payouts={"単勝": {(1,): 300}}),
         _race("261229", no=2, order=(2, 1, 3), payouts={"単勝": {(2,): 400}}),
     ]
     prior = [0.5, 0.15, 0.1, 0.1, 0.08, 0.07]
-    import numpy as np
-
     odds_map = {("261229", 24, 1): {"単勝": {"1": 3.0}}}
     predictions = {
         ("261229", 24, 1): {
@@ -107,8 +117,6 @@ def test_evaluate_dayはML精度とEV検証と保存済みライブ予測を別�
 
 
 def test_update_daily_metricsは増分更新し_後から予測が足された日だけ再計算する(tmp_path):
-    from dataclasses import replace
-
     base_races, _ = simulate(12, 1.0, 1.0)
     days = ["261225", "261226", "261227", "261228", "261229"]
     races = [replace(r, day=days[i % len(days)], venue=24, no=i + 1) for i, r in enumerate(base_races)]
@@ -116,7 +124,7 @@ def test_update_daily_metricsは増分更新し_後から予測が足された�
 
     def fit_model(train):
         fit_calls.append(len(train))
-        return _FixedModel([0.5, 0.2, 0.1, 0.1, 0.05, 0.05])
+        return FixedModel([0.5, 0.2, 0.1, 0.1, 0.05, 0.05])
 
     now = datetime(2026, 12, 30, 7, 30, tzinfo=JST)
     status1 = update_daily_metrics(
@@ -167,3 +175,124 @@ def test_update_daily_metricsは増分更新し_後から予測が足された�
     daily = {row["day"]: row for row in load_jsonl(tmp_path / "metrics/daily.jsonl")}
     assert daily["261228"]["live_races"] == 1
     assert json.loads((tmp_path / "metrics/status.json").read_text())["prediction_races"] == 1
+
+
+def test_成績にない中止レースのオッズや予測があっても毎回再評価し続けない(tmp_path):
+    base_races, _ = simulate(10, 1.0, 1.0)
+    days = ["261226", "261227", "261228", "261229"]
+    races = [replace(r, day=days[i % len(days)], venue=24, no=i + 1) for i, r in enumerate(base_races)]
+    odds_dir = tmp_path / "odds"
+    odds_dir.mkdir(parents=True)
+    # 成績に存在しない 99R（中止・不成立など）のオッズと予測を置いておく
+    (odds_dir / "20261229.jsonl").write_text(
+        json.dumps(
+            {
+                "captured_at": "2026-12-29T15:12:00+09:00",
+                "day": "20261229",
+                "venue": 24,
+                "no": 99,
+                "scheduled_deadline": "2026-12-29T15:17:00+09:00",
+                "page_deadline": "15:17",
+                "odds": {"単勝": {"1": 3.0}},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    save_prediction(
+        tmp_path / "predictions",
+        "20261229",
+        24,
+        99,
+        [0.5, 0.2, 0.1, 0.1, 0.05, 0.05],
+        [],
+        captured_at="2026-12-29T15:12:00+09:00",
+        scheduled_deadline="2026-12-29T15:17:00+09:00",
+        page_deadline="15:17",
+    )
+    fit_calls = []
+
+    def fit_model(train):
+        fit_calls.append(len(train))
+        return FixedModel([0.5, 0.2, 0.1, 0.1, 0.05, 0.05])
+
+    now = datetime(2026, 12, 30, 7, 30, tzinfo=JST)
+    status1 = update_daily_metrics(
+        data_dir=tmp_path,
+        lookback_days=2,
+        min_train_days=2,
+        fit_model=fit_model,
+        now=now,
+        races=races,
+    )
+    assert status1["updated_days"] == ["261228", "261229"]
+    status2 = update_daily_metrics(
+        data_dir=tmp_path,
+        lookback_days=2,
+        min_train_days=2,
+        fit_model=fit_model,
+        now=now,
+        races=races,
+    )
+    assert status2["updated_days"] == []
+    assert len(fit_calls) == 2
+
+
+def test_load_jsonlとload_predictionsはdict以外のJSON行を読み飛ばす(tmp_path):
+    jsonl_path = tmp_path / "sample.jsonl"
+    jsonl_path.write_text('null\n123\n[1, 2]\n"text"\n{broken\n{"day": "261229"}\n', encoding="utf-8")
+    assert load_jsonl(jsonl_path) == [{"day": "261229"}]
+
+    pred_dir = tmp_path / "predictions"
+    pred_dir.mkdir()
+    valid = {
+        "captured_at": "2026-12-29T15:12:00+09:00",
+        "day": "20261229",
+        "venue": 24,
+        "no": 1,
+        "scheduled_deadline": "2026-12-29T15:17:00+09:00",
+        "page_deadline": "15:17",
+        "lead_minutes": 5,
+        "win_probs": [0.5, 0.1, 0.1, 0.1, 0.1, 0.1],
+        "picks": [],
+        "notified": False,
+    }
+    (pred_dir / "20261229.jsonl").write_text(
+        f"null\n123\n[]\n{json.dumps(valid)}\n",
+        encoding="utf-8",
+    )
+    assert list(load_predictions(pred_dir)) == [("261229", 24, 1)]
+
+
+def test_学習に必要な日数が足りないときは理由を1行出力して終了する(tmp_path, capsys):
+    races = [_race("261229", no=1)]
+    status = update_daily_metrics(data_dir=tmp_path, min_train_days=30, races=races)
+    assert status["updated_days"] == []
+    out = capsys.readouterr().out
+    assert "need >30 result days (have 1)" in out
+
+
+def test_daily_CLIはfetchエラーがあれば保存後に非ゼロ終了し_404のみなら正常終了する(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(main, "DATA", tmp_path)
+    monkeypatch.setattr(main, "load", lambda data: [])
+
+    monkeypatch.setattr(
+        main,
+        "fetch_recent",
+        lambda days, data: {"downloaded": [], "missing": ["k261229.lzh"], "errors": []},
+    )
+    main._run_cli(["daily", "7", "3"])
+    assert "daily done:" in capsys.readouterr().out
+    assert (tmp_path / "metrics/status.json").exists()
+
+    monkeypatch.setattr(
+        main,
+        "fetch_recent",
+        lambda days, data: {"downloaded": [], "missing": [], "errors": ["b261229.lzh: TimeoutError: timed out"]},
+    )
+    with pytest.raises(SystemExit) as exc:
+        main._run_cli(["daily", "7", "3"])
+    assert exc.value.code == 1
+    assert "daily done:" in capsys.readouterr().out
+    saved = json.loads((tmp_path / "metrics/status.json").read_text())
+    assert saved["fetch"]["errors"] == ["b261229.lzh: TimeoutError: timed out"]

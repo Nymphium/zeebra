@@ -6,9 +6,11 @@
 
 import json
 import urllib.request
+from datetime import datetime
 
 from zeebra.model import fit
 from zeebra.races import Race
+from zeebra.schedule import JST
 from zeebra.tickets import TICKETS, ticket_probs
 
 KINDS = ("単勝", "複勝", "2連単", "2連複")
@@ -77,6 +79,7 @@ def notifier(model, entries, send, on_predict=None):
         race = Race(day[2:], venue, no, racers, (None,) * 6, 0, 0, (), frozenset(), {}, ages, series)
         win = model.win([race])[0] if on_predict is not None else None
         picks = race_picks(model, race, odds)
+        captured_at = datetime.now(JST).isoformat(timespec="seconds") if on_predict is not None else None
         notified = False
         try:
             if send is not None and picks:
@@ -84,7 +87,17 @@ def notifier(model, entries, send, on_predict=None):
                 notified = True
         finally:
             if on_predict is not None:
-                on_predict(day, venue, no, win, picks, scheduled_deadline, page_deadline, notified)
+                on_predict(
+                    day,
+                    venue,
+                    no,
+                    win,
+                    picks,
+                    scheduled_deadline,
+                    page_deadline,
+                    notified,
+                    captured_at=captured_at,
+                )
 
     return on_odds
 

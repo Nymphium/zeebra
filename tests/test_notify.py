@@ -2,14 +2,18 @@
 
 import json
 from dataclasses import replace
+from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import numpy as np
+import pytest
 from test_model import simulate
 from test_races import PROGRAM
 
 import zeebra.__main__ as main
 from zeebra.notify import find_picks, fit_notifier, format_message, notifier, send_discord
 from zeebra.races import _program
+from zeebra.schedule import JST
 from zeebra.tickets import order_probs
 
 ENTRIES = _program(PROGRAM)  # 24場1Rの6艇
@@ -156,6 +160,7 @@ def test_recordは通知用モデルを準備できなくても通知なしで�
     assert _record(monkeypatch, broken) is None
     out = capsys.readouterr().out
     assert out.count("\n") == 1
+    assert out.startswith("predict/notify disabled:")
     assert "成績ファイルが 壊れています" in out
 
 
@@ -183,13 +188,28 @@ def test_notifierはDiscord送信が失敗しても予測ログを残してか�
     def fail_send(text):
         raise RuntimeError("discord down")
 
-    def on_predict(day, venue, no, win, picks, scheduled_deadline, page_deadline, notified):
-        logged.append((day, venue, no, notified, len(picks)))
+    def on_predict(day, venue, no, win, picks, scheduled_deadline, page_deadline, notified, *, captured_at=None):
+        logged.append((day, venue, no, notified, len(picks), captured_at))
 
     on_odds = notifier(MODEL, ENTRIES, fail_send, on_predict=on_predict)
-    try:
+    with pytest.raises(RuntimeError, match="discord down"):
         on_odds("20261230", 24, 1, {"単勝": {"1": 3.0}}, "2026-12-30T15:17:00+09:00", "15:17")
-        raise AssertionError("例外が送出されるはず")
-    except RuntimeError as err:
-        assert "discord down" in str(err)
-    assert logged == [("20261230", 24, 1, False, 1)]
+    assert len(logged) == 1
+    assert logged[0][:5] == ("20261230", 24, 1, False, 1)
+    assert logged[0][5] is not None
+
+
+def test_notifierはsendの遅延より前の時刻をcaptured_atとして渡す(monkeypatch):
+    now = [datetime(2026, 12, 30, 15, 16, 55, tzinfo=JST)]
+    monkeypatch.setattr("zeebra.notify.datetime", SimpleNamespace(now=lambda tz=None: now[0]))
+    captured = []
+
+    def slow_send(text):
+        now[0] += timedelta(seconds=15)
+
+    def on_predict(day, venue, no, win, picks, scheduled_deadline, page_deadline, notified, *, captured_at=None):
+        captured.append((notified, captured_at))
+
+    on_odds = notifier(MODEL, ENTRIES, slow_send, on_predict=on_predict)
+    on_odds("20261230", 24, 1, {"単勝": {"1": 3.0}}, "2026-12-30T15:17:00+09:00", "15:17")
+    assert captured == [(True, "2026-12-30T15:16:55+09:00")]

@@ -1,11 +1,12 @@
 """zeebra のローカル・LAN 閲覧用 Streamlit ダッシュボード。
 
-起動例: uv run streamlit run zeebra/dashboard.py
+起動例: uv run python -m streamlit run zeebra/dashboard.py
 全期間の .lzh は読み込まず、data/metrics/ の日次キャッシュと当日の番組表・JSONL だけを読む。
 """
 
 import json
 import os
+import subprocess
 from datetime import datetime
 from pathlib import Path
 
@@ -15,11 +16,9 @@ import pandas as pd
 import streamlit as st
 
 from zeebra.daily import format_day, load_jsonl
-from zeebra.ev import load_odds
 from zeebra.notify import KINDS
-from zeebra.predictions import load_predictions
 from zeebra.races import _extract
-from zeebra.schedule import JST, parse_schedule
+from zeebra.schedule import JST, notifiable, parse_schedule
 
 VENUES = {
     1: "桐生",
@@ -72,16 +71,74 @@ def _read_status(metrics_dir):
 def _load_today_schedule(program_path_str, day, mtime_ns, size):
     path = Path(program_path_str)
     if not path.exists() or size == 0:
-        return []
-    return parse_schedule(_extract(path), day)
+        return [], None
+    try:
+        return parse_schedule(_extract(path), day), None
+    except (subprocess.CalledProcessError, OSError) as err:
+        return [], f"番組表 ({path.name}) の展開に失敗しました: {err}"
 
 
 def _today_schedule(data_dir, day):
     path = data_dir / f"b{day[2:]}.lzh"
     if not path.exists():
-        return []
-    stat = path.stat()
+        return [], None
+    try:
+        stat = path.stat()
+    except OSError as err:
+        return [], f"番組表 ({path.name}) を読めませんでした: {err}"
     return _load_today_schedule(str(path), day, stat.st_mtime_ns, stat.st_size)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def _load_day_jsonl_records(path_str, mtime_ns, size, *, only_notifiable=True, required_key=None):
+    path = Path(path_str)
+    if not path.exists() or size == 0:
+        return {}, 0
+    records = {}
+    all_keys = set()
+    try:
+        with path.open(encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                    if not isinstance(row, dict):
+                        continue
+                    if required_key is not None and required_key not in row:
+                        continue
+                    day = row["day"][2:] if len(row["day"]) == 8 else row["day"]
+                    key = (day, int(row["venue"]), int(row["no"]))
+                    all_keys.add(key)
+                    lead = int(row.get("lead_minutes", 5))
+                    if only_notifiable and not notifiable(row, lead):
+                        continue
+                    records[key] = row
+                except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                    continue
+    except OSError:
+        return {}, 0
+    return records, len(all_keys)
+
+
+def _today_records(directory, today, *, required_key=None):
+    path = Path(directory) / f"{today}.jsonl"
+    try:
+        stat = path.stat()
+    except OSError:
+        return {}, 0
+    return _load_day_jsonl_records(
+        str(path), stat.st_mtime_ns, stat.st_size, only_notifiable=True, required_key=required_key
+    )
+
+
+def _weighted_rolling_mean(df, col, window_days):
+    indexed = df.set_index("date").sort_index()
+    valid = indexed[col].notna() & (indexed["races"] > 0)
+    weights = indexed["races"].astype(float).where(valid, 0.0)
+    values = indexed[col].astype(float).where(valid, 0.0)
+    denom = weights.rolling(f"{window_days}D", min_periods=1).sum()
+    return (values * weights).rolling(f"{window_days}D", min_periods=1).sum() / denom.where(denom > 0)
 
 
 def _daily_dataframe(rows):
@@ -191,14 +248,21 @@ def _render_today(data_dir, status):
     now = datetime.now(JST)
     today = now.strftime("%Y%m%d")
     today_short = today[2:]
-    schedule = _today_schedule(data_dir, today)
-    odds_today = {k: v for k, v in load_odds(data_dir / "odds").items() if k[0] == today_short}
-    preds_today = {k: v for k, v in load_predictions(data_dir / "predictions", only_notifiable=False).items() if k[0] == today_short}
+    schedule, schedule_error = _today_schedule(data_dir, today)
+    odds_today, odds_total_races = _today_records(data_dir / "odds", today, required_key="odds")
+    preds_today, preds_total_races = _today_records(data_dir / "predictions", today)
+
+    if schedule_error:
+        st.warning(schedule_error)
 
     total_races = len(schedule)
     recorded_count = len(odds_today)
     remaining = [r for r in schedule if r.deadline > now and (today_short, r.venue, r.no) not in odds_today]
-    next_deadline = remaining[0].deadline.strftime("%H:%M") + f" ({venue_label(remaining[0].venue)} {remaining[0].no}R)" if remaining else "なし"
+    next_deadline = (
+        remaining[0].deadline.strftime("%H:%M") + f" ({venue_label(remaining[0].venue)} {remaining[0].no}R)"
+        if remaining
+        else "なし"
+    )
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("当日予定", f"{total_races} R" if total_races else "番組表なし")
@@ -207,14 +271,26 @@ def _render_today(data_dir, status):
     c4.metric("次の締切", next_deadline)
 
     if total_races:
-        st.progress(min(recorded_count / total_races, 1.0), text=f"{today[:4]}-{today[4:6]}-{today[6:8]} 進捗 {recorded_count}/{total_races} R")
+        st.progress(
+            min(recorded_count / total_races, 1.0), text=f"{format_day(today)} 進捗 {recorded_count}/{total_races} R"
+        )
+
+    excluded_notes = []
+    if odds_total_races > len(odds_today):
+        excluded_notes.append(f"オッズ通知対象外 {odds_total_races - len(odds_today)} R（全 {odds_total_races} R 中）")
+    if preds_total_races > len(preds_today):
+        excluded_notes.append(f"予測通知対象外 {preds_total_races - len(preds_today)} R（全 {preds_total_races} R 中）")
+    if excluded_notes:
+        st.caption("除外（早すぎ/締切後）: " + " / ".join(excluded_notes))
 
     if status.get("last_sync_at"):
         st.caption(
             f"最終同期: {status['last_sync_at']} / 最新成績日: {format_day(status['latest_result_day']) if status.get('latest_result_day') else '-'}"
         )
     else:
-        st.info("まだ日次評価キャッシュがありません。`uv run python -m zeebra daily` を実行すると精度・収支が表示されます。")
+        st.info(
+            "まだ日次評価キャッシュがありません。`uv run python -m zeebra daily` を実行すると精度・収支が表示されます。"
+        )
 
     st.subheader("当日のライブ予測・EV候補")
     if not preds_today:
@@ -222,16 +298,19 @@ def _render_today(data_dir, status):
         return
 
     pick_rows, race_rows = [], []
-    for (_, venue, no), pred in sorted(preds_today.items(), key=lambda kv: (kv[1].get("captured_at", ""), kv[0][1], kv[0][2]), reverse=True):
+    for (_, venue, no), pred in sorted(
+        preds_today.items(), key=lambda kv: (kv[1].get("captured_at", ""), kv[0][1], kv[0][2]), reverse=True
+    ):
         probs = pred.get("win_probs") or []
         top_boat = int(np.argmax(probs)) + 1 if len(probs) == 6 else None
         top_prob = max(probs) if len(probs) == 6 else None
+        deadline = pred.get("page_deadline") or (pred.get("scheduled_deadline") or "")[11:16]
         race_rows.append(
             {
                 "取得時刻": (pred.get("captured_at") or "")[11:19],
                 "場": venue_label(venue),
                 "R": no,
-                "締切": pred.get("page_deadline") or (pred.get("scheduled_deadline") or "")[11:16],
+                "締切": deadline,
                 "本命": f"{top_boat}号艇" if top_boat else "-",
                 "1着予測": f"{top_prob:.1%}" if top_prob is not None else "-",
                 "候補数": len(pred.get("picks") or []),
@@ -244,7 +323,7 @@ def _render_today(data_dir, status):
                     "取得時刻": (pred.get("captured_at") or "")[11:19],
                     "場": venue_label(venue),
                     "R": no,
-                    "締切": pred.get("page_deadline") or "",
+                    "締切": deadline,
                     "券種": p["kind"],
                     "組": p["ticket"],
                     "確率": f"{p['prob']:.1%}",
@@ -285,8 +364,13 @@ def _render_accuracy(daily_rows, df):
         st.warning("選択した期間にデータがありません。")
         return
 
+    view_df = view_df.sort_values("date").copy()
     weights = view_df["races"].astype(float)
     total_races = int(weights.sum())
+    if total_races == 0:
+        st.warning("選択した期間に評価対象レースがありません。")
+        return
+
     w_ll = float(np.average(view_df["win_log_loss"], weights=weights))
     w_base = float(np.average(view_df["baseline_log_loss"], weights=weights))
     w_hit = float(np.average(view_df["win_hit_rate"], weights=weights))
@@ -301,10 +385,10 @@ def _render_accuracy(daily_rows, df):
     c4.metric("Brier score", f"{w_brier:.4f}")
     c5.metric("3連単 log-loss", f"{w_order_ll:.4f}")
 
-    view_df["ll_ma"] = view_df["win_log_loss"].rolling(window, min_periods=1).mean()
-    view_df["base_ma"] = view_df["baseline_log_loss"].rolling(window, min_periods=1).mean()
-    view_df["hit_ma"] = view_df["win_hit_rate"].rolling(window, min_periods=1).mean()
-    view_df["lane1_ma"] = view_df["lane1_hit_rate"].rolling(window, min_periods=1).mean()
+    view_df["ll_ma"] = _weighted_rolling_mean(view_df, "win_log_loss", window).to_numpy()
+    view_df["base_ma"] = _weighted_rolling_mean(view_df, "baseline_log_loss", window).to_numpy()
+    view_df["hit_ma"] = _weighted_rolling_mean(view_df, "win_hit_rate", window).to_numpy()
+    view_df["lane1_ma"] = _weighted_rolling_mean(view_df, "lane1_hit_rate", window).to_numpy()
 
     st.subheader(f"1着 log-loss 推移（{window}日移動平均）")
     ll_long = view_df.melt(
@@ -337,7 +421,9 @@ def _render_accuracy(daily_rows, df):
         var_name="系列",
         value_name="hit_rate",
     )
-    hit_long["系列"] = hit_long["系列"].map({"hit_ma": f"{window}日平均 モデル", "lane1_ma": f"{window}日平均 1号艇固定"})
+    hit_long["系列"] = hit_long["系列"].map(
+        {"hit_ma": f"{window}日平均 モデル", "lane1_ma": f"{window}日平均 1号艇固定"}
+    )
     chart_hit = (
         alt.Chart(hit_long)
         .mark_line(point=True)
@@ -361,7 +447,9 @@ def _render_accuracy(daily_rows, df):
             alt.Chart(cal)
             .mark_line(point=True, color="#1f77b4")
             .encode(
-                x=alt.X("予測平均:Q", title="予測確率の平均", axis=alt.Axis(format="%"), scale=alt.Scale(domain=[0, 1])),
+                x=alt.X(
+                    "予測平均:Q", title="予測確率の平均", axis=alt.Axis(format="%"), scale=alt.Scale(domain=[0, 1])
+                ),
                 y=alt.Y("実際的中率:Q", title="実際の1着率", axis=alt.Axis(format="%"), scale=alt.Scale(domain=[0, 1])),
                 tooltip=[
                     "帯:N",
@@ -382,14 +470,21 @@ def _render_accuracy(daily_rows, df):
         st.subheader("保存済みライブ予測の精度（結果突合済）")
         show_live = live_df[["day", "live_races", "live_win_log_loss", "live_win_hit_rate", "live_brier"]].copy()
         show_live["day"] = show_live["day"].map(format_day)
+        show_live["live_win_hit_rate"] = show_live["live_win_hit_rate"].map(
+            lambda v: f"{v:.1%}" if pd.notna(v) else "-"
+        )
         show_live.columns = ["日", "突合R", "log-loss", "的中率", "Brier"]
         st.dataframe(show_live, hide_index=True, width="stretch")
 
 
 def _render_ev(daily_rows, df, picks_rows):
+    options = ["保存済みライブ予測（record 時そのまま）", "日次再学習検証（ev と同条件）"]
+    has_live_bets = not df.empty and int(df["live_bets"].sum()) > 0
+    has_ev_bets = not df.empty and int(df["ev_bets"].sum()) > 0
     source_label = st.radio(
         "検証ソース",
-        options=["保存済みライブ予測（record 時そのまま）", "日次再学習検証（ev と同条件）"],
+        options=options,
+        index=1 if (not has_live_bets and has_ev_bets) else 0,
         horizontal=True,
     )
     source = "live" if source_label.startswith("保存済み") else "ev"
@@ -410,14 +505,30 @@ def _render_ev(daily_rows, df, picks_rows):
     back_total = int(df[back_col].sum())
     profit_total = back_total - cost_total
     roi = back_total / cost_total if cost_total else 0.0
-    margin = _pick_margin(picks_df)
+
+    picks_count = len(picks_df)
+    if picks_count < bets_total:
+        st.warning(
+            f"精算明細 (picks.jsonl: {picks_count:,}件) が日次集計 (daily.jsonl: {bets_total:,}件) より少ないため、"
+            "95%幅は計算できません。`uv run python -m zeebra daily` を再実行してください。"
+        )
+        margin_delta = "明細不足 (95%幅未計算)"
+    else:
+        if picks_count > bets_total:
+            st.warning(
+                f"精算明細 (picks.jsonl: {picks_count:,}件) と日次集計 (daily.jsonl: {bets_total:,}件) の件数が一致しません。"
+            )
+        margin = _pick_margin(picks_df)
+        margin_delta = f"±{margin:.1%} (95%幅)"
 
     c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("購入点数", f"{bets_total:,}")
-    c2.metric("的中数", f"{hits_total:,}", delta=f"{hits_total / bets_total:.1%}" if bets_total else "-")
+    c2.metric(
+        "的中数", f"{hits_total:,}", delta=f"{hits_total / bets_total:.1%}" if bets_total else "-", delta_color="off"
+    )
     c3.metric("購入額", f"{cost_total:,} 円")
     c4.metric("払戻額", f"{back_total:,} 円", delta=f"{profit_total:+,} 円")
-    c5.metric("回収率", f"{roi:.1%}", delta=f"±{margin:.1%} (95%幅)")
+    c5.metric("回収率", f"{roi:.1%}", delta=margin_delta, delta_color="off")
 
     active = df[df[bets_col] > 0].copy()
     active["cum_profit"] = (active[back_col] - active[cost_col]).cumsum()
@@ -454,8 +565,12 @@ def _render_ev(daily_rows, df, picks_rows):
         recent = picks_df.sort_values(["day", "venue", "no"], ascending=[False, True, True]).head(100).copy()
         recent["day"] = recent["day"].map(format_day)
         recent["venue"] = recent["venue"].map(venue_label)
-        recent["結果"] = recent.apply(lambda r: "返還" if r.get("void") else ("的中" if r.get("hit") else "外れ"), axis=1)
-        show_picks = recent[["day", "venue", "no", "kind", "ticket", "prob", "odds", "ev", "order", "結果", "profit"]].copy()
+        recent["結果"] = recent.apply(
+            lambda r: "返還" if r.get("void") else ("的中" if r.get("hit") else "外れ"), axis=1
+        )
+        show_picks = recent[
+            ["day", "venue", "no", "kind", "ticket", "prob", "odds", "ev", "order", "結果", "profit"]
+        ].copy()
         show_picks["prob"] = show_picks["prob"].map(lambda v: f"{v:.1%}")
         show_picks["odds"] = show_picks["odds"].map(lambda v: f"{v:.2f}")
         show_picks.columns = ["日", "場", "R", "券種", "組", "確率", "オッズ", "EV", "着順", "結果", "収支"]
@@ -475,11 +590,38 @@ def _render_ops(data_dir, status, df):
 
     if not df.empty:
         st.subheader("日次メトリクス一覧")
-        show = df[
-            ["day", "races", "odds_races", "live_races", "win_log_loss", "baseline_log_loss", "win_hit_rate", "ev_cost", "ev_back", "ev_profit"]
-        ].sort_values("day", ascending=False).copy()
+        show = (
+            df[
+                [
+                    "day",
+                    "races",
+                    "odds_races",
+                    "live_races",
+                    "win_log_loss",
+                    "baseline_log_loss",
+                    "win_hit_rate",
+                    "ev_cost",
+                    "ev_back",
+                    "ev_profit",
+                ]
+            ]
+            .sort_values("day", ascending=False)
+            .copy()
+        )
         show["day"] = show["day"].map(format_day)
-        show.columns = ["日", "成績R", "オッズR", "予測R", "log-loss", "基準LL", "1着的中率", "EV購入", "EV払戻", "EV収支"]
+        show["win_hit_rate"] = show["win_hit_rate"].map(lambda v: f"{v:.1%}" if pd.notna(v) else "-")
+        show.columns = [
+            "日",
+            "成績R",
+            "オッズR",
+            "予測R",
+            "log-loss",
+            "基準LL",
+            "1着的中率",
+            "EV購入",
+            "EV払戻",
+            "EV収支",
+        ]
         st.dataframe(show, hide_index=True, width="stretch")
 
 
@@ -512,4 +654,5 @@ def main():
         _render_ops(data_dir, status, df)
 
 
-main()
+if __name__ == "__main__":
+    main()

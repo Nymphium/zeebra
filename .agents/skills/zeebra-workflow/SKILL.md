@@ -28,7 +28,7 @@ disable-model-invocation: true
    uv run python -m zeebra daily 14 7
    ```
    - 手元にない日（`b*.lzh` / `k*.lzh`）だけ取得し、404（未公開）や一時エラーはスキップする。
-   - 評価キャッシュを `data/metrics/`（`daily.jsonl`, `picks.jsonl`, `status.json`）に保存し、ダッシュボード（`uv run streamlit run zeebra/dashboard.py`）で閲覧できる。
+   - 評価キャッシュを `data/metrics/`（`daily.jsonl`, `picks.jsonl`, `status.json`）に保存し、ダッシュボード（`uv run python -m streamlit run zeebra/dashboard.py`）で閲覧できる。
    - 完了条件: オッズを記録した日の `data/kYYMMDD.lzh` と `data/bYYMMDD.lzh` が揃い、`data/metrics/status.json` が更新されている。
 
 3. **件数を確認する**
