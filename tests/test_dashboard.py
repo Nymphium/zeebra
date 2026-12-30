@@ -131,6 +131,20 @@ def test_空のdataディレクトリでもエラーなく描画する(tmp_path,
     assert len(at.tabs) == 4
 
 
+def test_タイトルより前に日本時間の時計を描画する(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
+    at = AppTest.from_file(APP_PATH).run(timeout=15)
+    assert not at.exception
+    elements = list(at.main.children.values())
+    types = [e.type for e in elements]
+    clock = elements[types.index("html")]
+    assert 'id="zeebra-clock"' in clock.proto.body
+    assert "JST" in clock.proto.body
+    # ブラウザ側の無害化が生の SVG を消す
+    assert "<svg" not in clock.proto.body
+    assert types.index("html") < types.index("title")
+
+
 def test_日次キャッシュと精算明細があればKPIとタブを描画する(tmp_path, monkeypatch):
     metrics_dir = tmp_path / "metrics"
     _write_jsonl(metrics_dir / "daily.jsonl", [_sample_daily_row()])

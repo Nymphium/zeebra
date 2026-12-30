@@ -1519,6 +1519,56 @@ def _render_notify_toggle(data_dir):
     )
 
 
+# shortcut: 端末の時計で表示する。端末の時計がずれていれば表示もずれる。ずれが問題になったらサーバーの時刻との差を渡す
+_CLOCK_SVG = (
+    """
+  <svg viewBox="0 0 100 100" width="96" height="96" role="img" aria-label="日本時間の時計"
+       fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+    <circle cx="50" cy="50" r="47"/>
+"""
+    + "".join(f'<line x1="50" y1="6" x2="50" y2="12" transform="rotate({i * 30} 50 50)"/>' for i in range(12))
+    + """
+    <line data-hand="hour" x1="50" y1="50" x2="50" y2="28" stroke-width="5"/>
+    <line data-hand="minute" x1="50" y1="50" x2="50" y2="17" stroke-width="3"/>
+    <line data-hand="second" x1="50" y1="50" x2="50" y2="11" stroke="#e03131" stroke-width="1.5"/>
+  </svg>
+"""
+)
+# st.html の無害化は SVG と、タグを含むように見える script を消すので、「<」を逃がして script から差し込む
+_CLOCK_HTML = """
+<div id="zeebra-clock" style="display: flex; align-items: center; gap: 1rem">
+  <span data-digital style="font-size: 1.75rem; font-variant-numeric: tabular-nums">--:--:-- JST</span>
+</div>
+<script>
+(() => {
+  clearTimeout(window.zeebraClockTimer);
+  const face = document.getElementById("zeebra-clock");
+  face.querySelector("svg")?.remove();
+  face.insertAdjacentHTML("afterbegin", __SVG__);
+  const tick = () => {
+    const clock = document.getElementById("zeebra-clock");
+    if (!clock) return;
+    const jst = new Date(Date.now() + 9 * 3600 * 1000);
+    const h = jst.getUTCHours(), m = jst.getUTCMinutes(), s = jst.getUTCSeconds();
+    const angles = { hour: ((h % 12) + m / 60) * 30, minute: (m + s / 60) * 6, second: s * 6 };
+    for (const [hand, angle] of Object.entries(angles)) {
+      clock.querySelector(`[data-hand="${hand}"]`).setAttribute("transform", `rotate(${angle} 50 50)`);
+    }
+    const digits = [h, m, s].map((v) => String(v).padStart(2, "0")).join(":");
+    clock.querySelector("[data-digital]").textContent = `${digits} JST`;
+    // setInterval だと秒の変わり目から最大1秒遅れて見える
+    window.zeebraClockTimer = setTimeout(tick, 1000 - (Date.now() % 1000));
+  };
+  tick();
+})();
+</script>
+""".replace("__SVG__", json.dumps(_CLOCK_SVG).replace("<", "\\u003c"))
+
+
+def _render_clock():
+    st.html(_CLOCK_HTML, unsafe_allow_javascript=True)
+
+
 def main():
     st.set_page_config(page_title="zeebra ダッシュボード", layout="wide")
     data_dir = _data_dir()
@@ -1528,6 +1578,7 @@ def main():
     picks_rows = load_jsonl(metrics_dir / "picks.jsonl")
     df = _daily_dataframe(daily_rows)
 
+    _render_clock()
     st.title("zeebra モニタ")
     _render_notify_toggle(data_dir)
     if st.sidebar.button("再読み込み"):
