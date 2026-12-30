@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 from zeebra.ev import load_odds
 from zeebra.odds import save_snapshot
-from zeebra.schedule import ScheduledRace, parse_schedule, recorded_keys, run_schedule
+from zeebra.schedule import ScheduledRace, is_final, parse_schedule, recorded_keys, run_final, run_schedule
 
 JST = timezone(timedelta(hours=9))
 
@@ -305,3 +305,85 @@ def test_発売前でオッズを読めなかったレースもページの締�
     assert recorder.fetched == [(24, 1, "15:12"), (24, 2, "15:40"), (24, 1, "16:23")]
     assert [n[1:3] for n in recorder.notified] == [(24, 2), (24, 1)]
     assert recorded_keys(tmp_path, "20261229") == {(24, 1), (24, 2)}
+
+
+def test_ページの締切の5分後以降に取れた行だけを確定とする():
+    def row(captured, page_deadline="15:17"):
+        return {"day": "20261229", "captured_at": f"2026-12-29T{captured}+09:00", "page_deadline": page_deadline}
+
+    assert is_final(row("15:22:00"))
+    assert not is_final(row("15:21:59"))
+    assert not is_final(row("15:10:00"))
+    assert not is_final(row("15:22:00", page_deadline=None))
+
+
+FINAL_RACES = [
+    ScheduledRace("20261229", 24, no, datetime(2026, 12, 29, 10, minute, tzinfo=JST))
+    for no, minute in ((1, 0), (2, 30))
+]
+
+
+def run_final_with(recorder):
+    run_final(FINAL_RACES, out_dir=recorder.out_dir, now=recorder.now, sleep=recorder.sleep, fetch=recorder.fetch)
+
+
+def test_確定オッズは締切の5分後に1回ずつ取る(tmp_path, capsys):
+    recorder = Recorder(tmp_path, at(9, 0), {(24, 1): "10:00", (24, 2): "10:30"})
+    run_final_with(recorder)
+    assert recorder.fetched == [(24, 1, "10:05"), (24, 2, "10:35")]
+    assert capsys.readouterr().out.splitlines() == [
+        "final recorded 20261229 v24 1R",
+        "final recorded 20261229 v24 2R",
+    ]
+
+
+def test_確定の行があるレースは取らず_早すぎる行しかないレースは取る(tmp_path):
+    for no, captured in ((1, "10:05"), (2, "10:20")):
+        page_deadline = "10:00" if no == 1 else "10:30"
+        save_snapshot(
+            tmp_path,
+            "20261229",
+            24,
+            no,
+            {"単勝": {"1": 1.5}},
+            captured_at=f"2026-12-29T{captured}:00+09:00",
+            page_deadline=page_deadline,
+        )
+    with (tmp_path / "20261229.jsonl").open("a", encoding="utf-8") as f:
+        f.write('{"venue": 24, broken\n')
+    recorder = Recorder(tmp_path, at(11, 0), {(24, 2): "10:30"})
+    run_final_with(recorder)
+    assert recorder.fetched == [(24, 2, "11:00")]
+
+
+def test_ページの締切が番組表より遅いレースは_ページの締切の5分後に取り直す(tmp_path, capsys):
+    recorder = Recorder(tmp_path, at(9, 0), {(24, 1): "10:40", (24, 2): "10:30"})
+    run_final_with(recorder)
+    assert recorder.fetched == [(24, 1, "10:05"), (24, 2, "10:35"), (24, 1, "10:45")]
+    assert [is_final(row) for row in recorder.rows()] == [False, True, True]
+    assert capsys.readouterr().out.splitlines()[0] == "final too early 20261229 v24 1R: page deadline 10:40"
+
+
+def test_確定オッズの取得に失敗しても後続レースは取る(tmp_path, capsys):
+    recorder = Recorder(tmp_path, at(9, 0), {(24, 1): ValueError("オッズ欄がありません"), (24, 2): "10:30"})
+    run_final_with(recorder)
+    assert recorder.fetched == [(24, 1, "10:05"), (24, 2, "10:35")]
+    assert capsys.readouterr().out.splitlines() == [
+        "final error 20261229 v24 1R: オッズ欄がありません",
+        "final recorded 20261229 v24 2R",
+    ]
+
+
+def test_確定の行は締切前の行を読む処理に混ざらない(tmp_path):
+    save_snapshot(tmp_path, "20261230", 24, 1, {"単勝": {"1": 1.5}}, captured_at="2026-12-30T15:12:00+09:00")
+    before = load_odds(tmp_path), recorded_keys(tmp_path, "20261230")
+    for no in (1, 2):
+        save_snapshot(
+            tmp_path / "final",
+            "20261230",
+            24,
+            no,
+            {"単勝": {"1": 9.9}},
+            captured_at="2026-12-30T15:12:00+09:00",
+        )
+    assert (load_odds(tmp_path), recorded_keys(tmp_path, "20261230")) == before

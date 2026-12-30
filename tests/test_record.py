@@ -11,7 +11,7 @@ from test_races import PROGRAM, RESULT
 
 import zeebra.__main__ as main
 from zeebra.races import parse
-from zeebra.schedule import JST, run_schedule
+from zeebra.schedule import JST, parse_schedule, run_final, run_schedule
 
 # 番組表（24場1R、締切 15:17）と同じ締切予定を載せた oddstf ページ。オッズは5号艇が欠場
 PAGE = "<table><tbody><tr><td>締切予定時刻</td><td>15:17</td></tr></tbody></table>" + ODDSTF
@@ -37,6 +37,7 @@ def test_recordは記録して通知し_再起動しても重ねず_evはその�
     monkeypatch.setattr(main, "load", lambda data: train + parse("261230", PROGRAM, RESULT))
     monkeypatch.setattr(main, "send_discord", lambda url, text: sent.append(text))
     monkeypatch.setattr(main, "run_schedule", partial(run_schedule, now=clock.now, sleep=clock.sleep))
+    monkeypatch.setattr(main, "run_final", partial(run_final, now=clock.now, sleep=clock.sleep))
     monkeypatch.setattr("zeebra.odds.datetime", SimpleNamespace(now=clock.now))
     monkeypatch.setattr("zeebra.odds.time", SimpleNamespace(sleep=clock.sleep))
     monkeypatch.setattr("zeebra.notify.datetime", SimpleNamespace(now=clock.now))
@@ -63,7 +64,26 @@ def test_recordは記録して通知し_再起動しても重ねず_evはその�
     assert all(": 100円（" in pick for pick in picks)
     assert not any("5" in ticket for ticket in tickets)  # 欠場の5号艇は買わない
 
+    final_path = tmp_path / "data/odds/final/20261230.jsonl"
+    [final] = [json.loads(line) for line in final_path.read_text().splitlines()]
+    assert datetime.fromisoformat(final["captured_at"]) >= datetime(2026, 12, 30, 15, 22, tzinfo=JST)
+
+    capsys.readouterr()
     main.ev_backtest()
-    day = next(line for line in capsys.readouterr().out.splitlines() if line.startswith("| 261230 |"))
+    with_final = capsys.readouterr().out
+    final_path.unlink()
+    main.ev_backtest()
+    assert capsys.readouterr().out == with_final
+    day = next(line for line in with_final.splitlines() if line.startswith("| 261230 |"))
     bets, _, cost = (int(cell) for cell in day.split("|")[2:5])
     assert (bets, cost) == (len(picks), 100 * len(picks))
+
+
+def test_finalコマンドはその日の番組表のレースの確定オッズを取る(monkeypatch):
+    calls = []
+    monkeypatch.setattr(main, "load_program", lambda day, data: PROGRAM)
+    monkeypatch.setattr(main, "run_final", lambda races, out_dir: calls.append((races, out_dir)))
+
+    main._run_cli(["final", "20261230"])
+
+    assert calls == [(parse_schedule(PROGRAM, "20261230"), main.DATA / "odds" / "final")]

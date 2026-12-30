@@ -1,4 +1,4 @@
-"""python -m zeebra fetch 日数 / daily [評価日数] [取得日数] / backtest / ev / odds YYYYMMDD 場 レース / record [YYYYMMDD] [分前]"""
+"""python -m zeebra fetch 日数 / daily [評価日数] [取得日数] / backtest / ev / odds YYYYMMDD 場 レース / record [YYYYMMDD] [分前] / final YYYYMMDD"""
 
 import os
 import sys
@@ -15,7 +15,7 @@ from zeebra.notify import fit_notifier, notifier, send_discord
 from zeebra.odds import fetch_odds
 from zeebra.predictions import save_prediction
 from zeebra.races import _program, load
-from zeebra.schedule import JST, load_program, parse_schedule, run_schedule
+from zeebra.schedule import JST, load_program, parse_schedule, run_final, run_schedule
 from zeebra.tickets import TICKETS, ticket_probs
 
 DATA = Path("data")
@@ -178,6 +178,8 @@ def record(day, lead_minutes=5):
     races = parse_schedule(program_text, day)
     on_odds = _make_on_odds(day, program_text, os.environ.get("DISCORD_WEBHOOK_URL", ""), lead_minutes=lead_minutes)
     run_schedule(races, DATA / "odds", lead_minutes=lead_minutes, on_odds=on_odds)
+    # 締切前の取得を遅らせないように、全部終わってから確定オッズを取る
+    run_final(races, DATA / "odds" / "final")
 
 
 def _run_cli(argv):
@@ -200,6 +202,8 @@ def _run_cli(argv):
             record(day)
         case ["record", day, lead]:
             record(day, int(lead))
+        case ["final", day]:
+            run_final(parse_schedule(load_program(day, DATA), day), DATA / "odds" / "final")
         case _:
             sys.exit(__doc__)
 
