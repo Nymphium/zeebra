@@ -482,7 +482,14 @@ def test_本日の開催場とこれからのレースと天候とレース名�
     assert race_elements
     race_el = race_elements[0]
     assert list(race_el.proto.selection_mode) == [race_el.proto.SelectionMode.SINGLE_ROW]
-    assert list(race_el.value.columns) == ["締切", "場", "R", "レース名", "状態", "注目EV"]
+    assert list(race_el.value.columns) == ["締切", "場", "R", "状態", "レース名", "注目EV"]
+    race_cols = json.loads(race_el.proto.columns)
+    assert race_cols["締切"]["width"] == 62
+    assert race_cols["場"]["width"] == 96
+    assert race_cols["R"]["width"] == 44
+    assert race_cols["状態"]["width"] == 56
+    assert race_cols["レース名"]["width"] == "large"
+    assert race_cols["注目EV"]["width"] == "medium"
     assert race_el.value["レース名"].to_list() == ["朝1戦", "予選特賞", "一般戦"]
     assert race_el.value["状態"].to_list() == ["記録済", "予定", "予定"]
     assert race_el.value["注目EV"].to_list() == ["🔥🔥 1.22 (1点)", "-", "-"]
@@ -1084,10 +1091,11 @@ def test_開催場カードのボタン押下でモーダルにどこに何枚�
     assert dlg_metrics["合計金額"].color == gray
 
     # 買い目表: 未終了分のみ、(deadline, -ev) 順で単勝1(1枚/100円) -> 2連単1-2(2枚/200円)
-    picks_df = next(d.value for d in dlg.dataframe if "枚数" in d.value.columns)
+    picks_el = next(d for d in dlg.dataframe if "枚数" in d.value.columns)
+    picks_df = picks_el.value
     assert list(picks_df.columns) == [
-        "締切",
         "R",
+        "締切",
         "レース名",
         "券種",
         "組",
@@ -1098,6 +1106,12 @@ def test_開催場カードのボタン押下でモーダルにどこに何枚�
         "EV",
         "通知",
     ]
+    picks_cols = json.loads(picks_el.proto.columns)
+    assert picks_cols["R"]["width"] == 44
+    assert picks_cols["締切"]["width"] == 62
+    assert picks_cols["レース名"]["width"] == "medium"
+    assert picks_cols["枚数"]["width"] == 56
+    assert picks_cols["通知"]["width"] == 48
     assert len(picks_df) == 2
     assert picks_df["券種"].to_list() == ["単勝", "2連単"]
     assert picks_df["組"].to_list() == ["1", "1-2"]
@@ -1106,8 +1120,15 @@ def test_開催場カードのボタン押下でモーダルにどこに何枚�
     assert picks_df["通知"].to_list() == ["済", "済"]
 
     # 全レースと買い方: 未終了昇順 -> 終了済昇順、人間向けかけ方表記
-    all_races_df = next(d.value for d in dlg.dataframe if "かけ方" in d.value.columns)
-    assert list(all_races_df.columns) == ["締切", "R", "レース名", "状態", "かけ方"]
+    all_races_el = next(d for d in dlg.dataframe if "かけ方" in d.value.columns)
+    all_races_df = all_races_el.value
+    assert list(all_races_df.columns) == ["R", "締切", "状態", "レース名", "かけ方"]
+    all_races_cols = json.loads(all_races_el.proto.columns)
+    assert all_races_cols["R"]["width"] == 44
+    assert all_races_cols["締切"]["width"] == 62
+    assert all_races_cols["状態"]["width"] == 56
+    assert all_races_cols["レース名"]["width"] == "medium"
+    assert all_races_cols["かけ方"]["width"] == "large"
     assert all_races_df["レース名"].to_list() == ["唐津2R特賞", "唐津3R一般", "唐津終了戦"]
     assert all_races_df["かけ方"].to_list() == [
         "単勝 1 を1枚 (100円) / 2連単 1-2 を2枚 (200円)",

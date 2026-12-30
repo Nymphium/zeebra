@@ -492,8 +492,8 @@ def _show_venue_modal(venue, meeting, venue_races, weather):
                         yen,
                         sheets,
                         {
-                            "締切": r["deadline_str"],
                             "R": r["no"],
+                            "締切": r["deadline_str"],
                             "レース名": r["race_title"] or "-",
                             "券種": p["kind"],
                             "組": p["ticket"],
@@ -520,7 +520,25 @@ def _show_venue_modal(venue, meeting, venue_races, weather):
 
             picks_df = pd.DataFrame([item[3] for item in upcoming_pick_items])
             picks_meta_df = pd.DataFrame([item[4] for item in upcoming_pick_items])
-            st.dataframe(_style_today_races(picks_df, picks_meta_df), hide_index=True, width="stretch")
+            picks_column_config = {
+                "R": st.column_config.NumberColumn("R", width=44),
+                "締切": st.column_config.TextColumn("締切", width=62),
+                "レース名": st.column_config.TextColumn("レース名", width="medium"),
+                "券種": st.column_config.TextColumn("券種", width=64),
+                "組": st.column_config.TextColumn("組", width=64),
+                "枚数": st.column_config.TextColumn("枚数", width=56),
+                "金額": st.column_config.TextColumn("金額", width=72),
+                "的中確率": st.column_config.TextColumn("的中確率", width=76),
+                "オッズ": st.column_config.TextColumn("オッズ", width=66),
+                "EV": st.column_config.NumberColumn("EV", width=56, format="%.2f"),
+                "通知": st.column_config.TextColumn("通知", width=48),
+            }
+            st.dataframe(
+                _style_today_races(picks_df, picks_meta_df),
+                hide_index=True,
+                width="stretch",
+                column_config=picks_column_config,
+            )
         else:
             has_recorded_upcoming = any(not r["finished"] and r["recorded"] for r in sorted_races)
             has_unrecorded_upcoming = any(not r["finished"] and not r["recorded"] for r in sorted_races)
@@ -539,10 +557,10 @@ def _show_venue_modal(venue, meeting, venue_races, weather):
             all_races_df = pd.DataFrame(
                 [
                     {
-                        "締切": r["deadline_str"],
                         "R": r["no"],
-                        "レース名": r["race_title"] or "-",
+                        "締切": r["deadline_str"],
                         "状態": r["status_label"],
+                        "レース名": r["race_title"] or "-",
                         "かけ方": _format_race_betting(r),
                     }
                     for r in sorted_races
@@ -551,10 +569,18 @@ def _show_venue_modal(venue, meeting, venue_races, weather):
             all_races_meta_df = pd.DataFrame(
                 [{"finished": r["finished"], "hot_level": r["hot_level"]} for r in sorted_races]
             )
+            all_races_column_config = {
+                "R": st.column_config.NumberColumn("R", width=44),
+                "締切": st.column_config.TextColumn("締切", width=62),
+                "状態": st.column_config.TextColumn("状態", width=56),
+                "レース名": st.column_config.TextColumn("レース名", width="medium"),
+                "かけ方": st.column_config.TextColumn("かけ方", width="large"),
+            }
             st.dataframe(
                 _style_today_races(all_races_df, all_races_meta_df),
                 hide_index=True,
                 width="stretch",
+                column_config=all_races_column_config,
                 height=min(460, 38 * len(all_races_df) + 42),
             )
         else:
@@ -949,8 +975,8 @@ def _render_today(data_dir, status, *, now=None):
                 "締切": r["deadline_str"],
                 "場": venue_label(r["venue"]),
                 "R": r["no"],
-                "レース名": r["race_title"] or "-",
                 "状態": r["status_label"],
+                "レース名": r["race_title"] or "-",
                 "注目EV": r["ev_label"],
             }
             for r in filtered_rows
@@ -958,10 +984,19 @@ def _render_today(data_dir, status, *, now=None):
     )
     meta_df = pd.DataFrame([{"finished": r["finished"], "hot_level": r["hot_level"]} for r in filtered_rows])
     styled = _style_today_races(display_df, meta_df)
+    today_races_column_config = {
+        "締切": st.column_config.TextColumn("締切", width=62),
+        "場": st.column_config.TextColumn("場", width=96),
+        "R": st.column_config.NumberColumn("R", width=44),
+        "状態": st.column_config.TextColumn("状態", width=56),
+        "レース名": st.column_config.TextColumn("レース名", width="large"),
+        "注目EV": st.column_config.TextColumn("注目EV", width="medium"),
+    }
     event = st.dataframe(
         styled,
         hide_index=True,
         width="stretch",
+        column_config=today_races_column_config,
         on_select="rerun",
         selection_mode="single-row",
         key="today_races_table_all",
