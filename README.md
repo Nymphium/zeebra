@@ -14,6 +14,7 @@ uv run python -m zeebra odds 20261229 24 1  # 1レース分の単勝・複勝・
 uv run python -m zeebra record      # 当日の各レースの締切5分前にオッズと予測を記録（data/odds/・data/predictions/）し、設定時は Discord に通知。締切60分前・15分前・2分前のオッズも記録する。そのあと確定オッズを data/odds/final/ に記録
 uv run python -m zeebra final 20261230  # その日の確定オッズのうち、未取得のレースを data/odds/final/ に記録
 uv run python -m zeebra ev          # 記録したオッズと成績で、通知ルールの買い目を日別に精算
+uv run python -m zeebra notify off  # Discord 通知を止める。on で戻す。引数なしで今の状態を表示
 uv run python -m streamlit run zeebra/dashboard.py  # LAN 内から閲覧できるモニタを起動（http://<ホストIP>:8501）
 uv run pytest
 ```
@@ -21,6 +22,8 @@ uv run pytest
 ### record の予測保存と通知
 
 `record` は起動時に `data/` にある当日より前の成績で締切前モデルを学習し、オッズを記録するたびに予測確率と買い目を `data/predictions/YYYYMMDD.jsonl` に追記する。環境変数 `DISCORD_WEBHOOK_URL` があると、あわせて通知ルールに合う買い目を Discord に送る。公式ページの締切予定が番組表より遅くて取り直すことになった早すぎる記録と、ページの締切を過ぎてから取れた記録は対象にしない。送信に失敗したときは理由を1行出力し、送り直さずに予測ログとオッズの記録を続ける。
+
+`data/notify_off` があるあいだは Discord に送らない（`notify off` で作り、`notify on` で消す）。通知のたびに確かめるので、`record` を動かしたまま切り替えられる。止めているあいだも予測と買い目は `data/predictions/` に残り、`notified` は `false` になる。
 
 ### オッズを記録する時点
 

@@ -15,6 +15,7 @@ disable-model-invocation: true
    uv run python -m zeebra record
    ```
    - `data/bYYMMDD.lzh` が無ければ公式配布元から1件取得し、各レースの締切5分前に `oddstf` と `odds2tf`（間2秒待機）を取得して `data/odds/YYYYMMDD.jsonl` に追記する。通知するのはこの行だけ。
+   - Discord 通知を止める: `uv run python -m zeebra notify off`、戻す: `uv run python -m zeebra notify on`（`record` は動かしたままでよい）。
    - 締切60分前・15分前・2分前のオッズも同時に記録し、それぞれ `data/odds/lead60/`・`data/odds/lead15/`・`data/odds/lead2/` の `YYYYMMDD.jsonl`（生ページは各 `raw/`）に保存する。確定オッズは `data/odds/final/`。
    - 締切前の記録のログには時点が付く（`recorded 20261230 v14 1R -5m`）。`-60m` の `error` は、発売前でオッズ欄がないページでも出る。`-5m` の `error` は取得の失敗として調べる。
    - 別の日や締切何分前かを指定する場合: `uv run python -m zeebra record 20261229 3`

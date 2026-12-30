@@ -67,11 +67,12 @@ def race_picks(model, race, odds):
     return find_picks({kind: ticket_probs(orders, kind)[0] for kind in NOTIFY_KINDS}, odds)
 
 
-def notifier(model, entries, send, on_predict=None):
+def notifier(model, entries, send, on_predict=None, enabled=lambda: True):
     """締切前オッズを受け取り、通知ルールの買い目があれば send(本文) へ渡す関数を返す。
 
     entries は番組表の (場, レース) → 艇番 → (成績, 年齢, 今節成績)。6艇そろわないレースは通知しない。
     on_predict が指定された場合は、買い目がなくても・送信に失敗しても予測結果を渡す。
+    enabled() は送る直前に毎回呼び、偽なら送らず未通知として扱う。
     送信の失敗などの例外は呼び出し側（run_schedule）へ伝える。
     """
 
@@ -86,7 +87,7 @@ def notifier(model, entries, send, on_predict=None):
         captured_at = datetime.now(JST).isoformat(timespec="seconds") if on_predict is not None else None
         notified = False
         try:
-            if send is not None and picks:
+            if send is not None and picks and enabled():
                 send(format_message(day, venue, no, picks, scheduled_deadline, page_deadline))
                 notified = True
         finally:

@@ -1,4 +1,4 @@
-"""python -m zeebra fetch 日数 / daily [評価日数] [取得日数] / backtest / ev / odds YYYYMMDD 場 レース / record [YYYYMMDD] [分前] / final YYYYMMDD"""
+"""python -m zeebra fetch 日数 / daily [評価日数] [取得日数] / backtest / ev / odds YYYYMMDD 場 レース / record [YYYYMMDD] [分前] / final YYYYMMDD / notify [on|off]"""
 
 import os
 import sys
@@ -142,6 +142,11 @@ def ev_backtest():
         print(f"| {name} | {r['bets']} | {r['hits']} | {r['cost']} | {r['back']} | {roi} |")
 
 
+def _notify_off():
+    # ファイルの有無で持つのは、動いている record を止めずに通知を切り替えるため
+    return DATA / "notify_off"
+
+
 def _make_on_odds(day, program_text, webhook, lead_minutes=5):
     """締切前オッズごとに予測を保存し、Webhook があれば買い目を通知する関数。"""
     try:
@@ -170,7 +175,9 @@ def _make_on_odds(day, program_text, webhook, lead_minutes=5):
                 lead_minutes=lead_minutes,
             )
 
-        return notifier(model, _program(program_text), send, on_predict=on_predict)
+        return notifier(
+            model, _program(program_text), send, on_predict=on_predict, enabled=lambda: not _notify_off().exists()
+        )
     except Exception as err:  # noqa: BLE001 - 予測用モデルの準備に失敗しても、取り直せない当日のオッズは記録する
         print(f"predict/notify disabled: {type(err).__name__}: {' '.join(str(err).split())}", flush=True)
         return None
@@ -220,6 +227,13 @@ def _run_cli(argv):
             record(day, int(lead))
         case ["final", day]:
             run_final(parse_schedule(load_program(day, DATA), day), DATA / "odds" / "final")
+        case ["notify", *rest] if rest in ([], ["on"], ["off"]):
+            if rest == ["off"]:
+                _notify_off().parent.mkdir(parents=True, exist_ok=True)
+                _notify_off().touch()
+            elif rest == ["on"]:
+                _notify_off().unlink(missing_ok=True)
+            print("notify off" if _notify_off().exists() else "notify on")
         case _:
             sys.exit(__doc__)
 

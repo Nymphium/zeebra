@@ -232,3 +232,64 @@ def test_notifierはsendの遅延より前の時刻をcaptured_atとして渡す
     on_odds = notifier(MODEL, ENTRIES, slow_send, on_predict=on_predict)
     on_odds("20261230", 24, 1, {"2連複": {"1-2": 6.0}}, "2026-12-30T15:17:00+09:00", "15:17")
     assert captured == [(True, "2026-12-30T15:16:55+09:00")]
+
+
+def test_通知がオフなら買い目があっても送らず予測結果には未通知として渡す():
+    sent, logged = [], []
+
+    def on_predict(day, venue, no, win, picks, scheduled_deadline, page_deadline, notified, *, captured_at=None):
+        logged.append((notified, len(picks)))
+
+    on_odds = notifier(MODEL, ENTRIES, sent.append, on_predict=on_predict, enabled=lambda: False)
+    on_odds("20261230", 24, 1, {"2連複": {"1-2": 6.0}}, None, "15:17")
+    assert sent == []
+    [(notified, count)] = logged
+    assert notified is False
+    assert count >= 1
+
+
+def test_通知のオンオフは送るたびに確かめる():
+    sent, state = [], {"on": False}
+    on_odds = notifier(MODEL, ENTRIES, sent.append, enabled=lambda: state["on"])
+    on_odds("20261230", 24, 1, {"2連複": {"1-2": 6.0}}, None, "15:17")
+    state["on"] = True
+    on_odds("20261230", 24, 1, {"2連複": {"1-2": 6.0}}, None, "15:17")
+    assert len(sent) == 1
+
+
+def test_recordはnotify_offがある間は送らず予測ログを残し_消すと送る(tmp_path, monkeypatch):
+    sent = []
+    monkeypatch.setattr(main, "DATA", tmp_path / "data")
+    monkeypatch.setattr(main, "fit_notifier", lambda train: MODEL)
+    monkeypatch.setattr(main, "send_discord", lambda url, text: sent.append(text))
+    on_odds = _record(monkeypatch, lambda data: [replace(simulate(1, 1.0, 1.0)[0][0], day="261229")])
+    flag = tmp_path / "data" / "notify_off"
+    flag.parent.mkdir(exist_ok=True)
+    flag.touch()
+    on_odds("20261230", 24, 1, {"2連複": {"1-2": 6.0}}, None, "15:17")
+    assert sent == []
+    [row] = [json.loads(line) for line in (tmp_path / "data/predictions/20261230.jsonl").read_text().splitlines()]
+    assert row["notified"] is False
+    assert row["picks"]
+    flag.unlink()
+    on_odds("20261230", 24, 1, {"2連複": {"1-2": 6.0}}, None, "15:17")
+    assert len(sent) == 1
+
+
+def test_notifyコマンドで通知のオンオフを切り替えて状態を表示する(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(main, "DATA", tmp_path / "data")
+    flag = tmp_path / "data" / "notify_off"
+
+    def run(*args):
+        main._run_cli(["notify", *args])
+        return capsys.readouterr().out
+
+    assert run() == "notify on\n"
+    assert not flag.exists()
+    assert [run("off"), run("off")] == ["notify off\n"] * 2
+    assert flag.exists()
+    assert run() == "notify off\n"
+    assert [run("on"), run("on")] == ["notify on\n"] * 2
+    assert not flag.exists()
+    with pytest.raises(SystemExit):
+        run("x")
