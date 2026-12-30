@@ -5,4 +5,4 @@ Description=zeebra daily result sync and ML evaluation
 Type=oneshot
 WorkingDirectory=%h/works/github/zeebra
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/usr/bin/uv run python -m zeebra daily 14 7
+ExecStart=/nix/var/nix/profiles/default/bin/nix develop --command uv run python -m zeebra daily 14 7

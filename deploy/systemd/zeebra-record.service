@@ -9,7 +9,7 @@ Type=simple
 WorkingDirectory=%h/works/github/zeebra
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=-%h/.config/zeebra/env
-ExecStart=/usr/bin/uv run python -m zeebra record
+ExecStart=/nix/var/nix/profiles/default/bin/nix develop --command uv run python -m zeebra record
 Restart=on-failure
 RestartSec=60
 

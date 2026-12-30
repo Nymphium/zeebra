@@ -29,7 +29,7 @@ uv run pytest
 
 ### 自動化（systemd user timer）
 
-`deploy/systemd/` に毎朝の同期・記録とダッシュボード常駐のユニット雛形を置いてある。`WorkingDirectory` と `ExecStart` の `uv` パスを環境に合わせて調整してから有効化する。ログアウト中や再起動後もタイマーとダッシュボードを動かすには `loginctl enable-linger $USER` を実行する。
+`deploy/systemd/` に毎朝の同期・記録とダッシュボード常駐のユニット雛形を置いてある。サービスは `nix develop` 経由で `uv` を実行する。`WorkingDirectory` と `ExecStart` の `nix` のパスを環境に合わせて調整してから有効化する。ログアウト中や再起動後もタイマーとダッシュボードを動かすには `loginctl enable-linger $USER` を実行する。
 
 ```sh
 loginctl enable-linger $USER
