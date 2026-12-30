@@ -834,6 +834,7 @@ def _build_pick_entries(rows):
 
 
 REFRESH_SECONDS = 60
+TELEBOAT_URL = "https://ib.mbrace.or.jp/"
 
 
 def _load_today(data_dir, now):
@@ -1674,6 +1675,7 @@ def main():
     if st.sidebar.button("再読み込み"):
         st.cache_data.clear()
         st.rerun()
+    st.sidebar.link_button("テレボートを開く", TELEBOAT_URL, help="公式の投票サイトのログイン画面を新しいタブで開く")
     st.sidebar.caption(f"データ: `{data_dir}`")
     if status.get("latest_result_day"):
         st.sidebar.caption(f"最新成績日: {format_day(status['latest_result_day'])}")

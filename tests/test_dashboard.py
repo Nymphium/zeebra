@@ -1906,6 +1906,14 @@ def test_開催場はこれからのアツいレースがある場を先頭に�
     assert [card.split('id="venue-')[1].split('"')[0] for card in cards] == ["23", "22", "24"]
 
 
+def test_サイドバーにテレボートを開くリンクを出す(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
+    at = AppTest.from_file(APP_PATH).run(timeout=15)
+    assert not at.exception
+    links = [(e.proto.label, e.proto.url) for e in at.sidebar.get("link_button")]
+    assert links == [("テレボートを開く", "https://ib.mbrace.or.jp/")]
+
+
 def test_通知スイッチの操作でnotify_offが作られ_消える(tmp_path, monkeypatch):
     monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
     at = AppTest.from_file(APP_PATH).run(timeout=15)
