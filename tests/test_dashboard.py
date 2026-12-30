@@ -550,6 +550,8 @@ def test_次の締切のHTMLは判定状況とカードへのリンクを出し�
     positions = [shown.index(text) for text in expected]
     assert positions == sorted(positions)
     assert 'href="#venue-24"' not in shown
+    assert shown.count("display: grid") == 1
+    assert shown.count("text-align: right") == 3
     assert "<b>" not in shown
     assert "なし" in _next_deadline_html([], {23})
 

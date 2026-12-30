@@ -774,7 +774,7 @@ def _venue_card_html(
 NEXT_DEADLINES = 3
 
 
-def _next_deadline_line(row, has_card, time_style):
+def _next_deadline_cells(row, has_card, time_style):
     race = html.escape(f"{venue_label(row['venue'])} {row['no']}R {row['race_title']}".strip())
     if has_card:
         race = f'<a style="color: inherit;" href="#venue-{row["venue"]}">{race}</a>'
@@ -783,10 +783,9 @@ def _next_deadline_line(row, has_card, time_style):
     else:
         status = "見送り" if row["recorded"] else "判定前"
     return (
-        '<div style="display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 0.75rem; '
-        'overflow-wrap: anywhere;">'
-        f'<span style="{time_style}">{row["deadline_str"]}</span><span>{race}</span><span>{status}</span>'
-        "</div>"
+        f'<span style="text-align: right; font-variant-numeric: tabular-nums; {time_style}">{row["deadline_str"]}</span>'
+        '<div style="display: flex; flex-wrap: wrap; column-gap: 0.75rem; min-width: 0; overflow-wrap: anywhere;">'
+        f"<span>{race}</span><span>{status}</span></div>"
     )
 
 
@@ -794,11 +793,12 @@ def _next_deadline_html(rows, card_venues):
     label = '<div style="font-size: 0.875rem;">次の締切</div>'
     if not rows:
         return f'{label}<div style="font-size: 2.25rem;">なし</div>'
-    later_style = "font-size: 1rem; font-variant-numeric: tabular-nums;"
-    return label + "".join(
-        _next_deadline_line(row, row["venue"] in card_venues, later_style if i else "font-size: 2.25rem;")
+    cells = "".join(
+        _next_deadline_cells(row, row["venue"] in card_venues, "font-size: 1rem;" if i else "font-size: 2.25rem;")
         for i, row in enumerate(rows)
     )
+    grid = "display: grid; grid-template-columns: max-content 1fr; column-gap: 0.75rem; align-items: baseline;"
+    return f'{label}<div style="{grid}">{cells}</div>'
 
 
 def _build_pick_entries(rows):
