@@ -82,14 +82,14 @@ def test_買い目が1点もなければ回収率を0として割り算をしな
 def test_オッズの記録がある日ごとに_その日より前のレースだけで学習して通知ルールの買い目を精算する():
     races = [
         _race(day="261227", no=1),
-        _race(day="261228", no=1, order=(1, 2, 3), payouts={"単勝": {(1,): 300}}),
-        _race(day="261228", no=2, order=(1, 2, 3), payouts={"単勝": {(1,): 300}}),  # オッズの記録がない
-        _race(day="261229", no=1, order=(3, 1, 2), payouts={"単勝": {(3,): 900}}),
+        _race(day="261228", no=1, order=(1, 2, 3), payouts={"2連複": {(1, 2): 300}}),
+        _race(day="261228", no=2, order=(1, 2, 3), payouts={"2連複": {(1, 2): 300}}),  # オッズの記録がない
+        _race(day="261229", no=1, order=(3, 1, 2), payouts={"2連複": {(1, 3): 900}}),
     ]
     odds_map = {
-        ("261228", 24, 1): {"単勝": {"1": 3.0, "2": 4.0}},  # 1号艇 0.5×3.0=1.50 → 買って的中 / 2号艇 0.2×4.0=0.80
-        ("261229", 24, 1): {"単勝": {"1": 2.5, "3": 30.0}},  # 1号艇 0.5×2.5=1.25 → 買って外れ / 3号艇は確率10%未満
-        ("261230", 24, 1): {"単勝": {"1": 3.0}},  # 成績がまだない日
+        ("261228", 24, 1): {"2連複": {"1-2": 6.0}},  # 0.325×6.0=1.95 → 買って的中
+        ("261229", 24, 1): {"2連複": {"1-2": 5.0, "1-3": 30.0}},  # 1.63 → 買って外れ / 1-3 は確率20%未満
+        ("261230", 24, 1): {"2連複": {"1-2": 6.0}},  # 成績がまだない日
     }
     trained = []
 
@@ -103,14 +103,15 @@ def test_オッズの記録がある日ごとに_その日より前のレース�
 
 
 def test_検証は通知と同じく_学習でも予測でも展示タイムと風と波に左右されない():
-    races, _ = simulate(300, 1.0, 1.0)
+    races, _ = simulate(350, 1.0, 1.0)
     races = [
         replace(r, day="261228" if i < 250 else "261229", no=i, payouts={"単勝": {(r.order[0],): 300}})
         for i, r in enumerate(races)
     ]
     other = [replace(r, exhibition=r.exhibition[::-1], wind=9, wave=9) for r in races]
-    # 1着確率が最大の艇は 1/6 以上なので、オッズ10倍なら必ず買い目になる
-    odds_map = {(r.day, r.venue, r.no): {"単勝": {str(b): 10.0 for b in range(1, 7)}} for r in races[250:]}
+    quinella = {f"{i}-{j}": 100.0 for i in range(1, 7) for j in range(i + 1, 7)}  # 確率20%以上の組は必ず買い目になる
+    exacta = {f"{i}-{j}": 100.0 for i in range(1, 7) for j in range(1, 7) if i != j}
+    odds_map = {(r.day, r.venue, r.no): {"2連複": quinella, "2連単": exacta} for r in races[250:]}
     result = evaluate(races, odds_map)
     assert result == evaluate(other, odds_map)
     assert summarize(result["261229"])["bets"] >= 50

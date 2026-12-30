@@ -1152,7 +1152,7 @@ def test_開催場カードのボタン押下でモーダルにどこに何枚�
     assert dlg.proto.dialog.title == "24 大村 — 大村ナイター"
     assert any("天候: 取得不可" in c.value for c in dlg.caption)
     assert any(
-        "現在の記録済みレースでは、通知ルール（確率10%以上・EV>1.05）を満たす買い目はありません（見送り推奨）。"
+        "現在の記録済みレースでは、通知ルール（2連単・2連複、確率20%以上・EV>1.5）を満たす買い目はありません（見送り推奨）。"
         in i.value
         for i in dlg.info
     )

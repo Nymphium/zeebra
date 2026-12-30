@@ -1,7 +1,7 @@
 """通知ルールで買い目を選び、Discord Webhook へ通知する。
 
-通知ルール: 単勝・複勝・2連単・2連複のうち、締切前モデルの的中確率が10%以上で、確率 × 締切前オッズ > 1.05
-（複勝は下限オッズ）の買い目を、期待値の高い順に1レース最大3点、各100円。
+通知ルール: 2連単・2連複のうち、締切前モデルの的中確率が20%以上で、確率 × 締切前オッズ > 1.5 の買い目を、
+期待値の高い順に1レース最大3点、各100円。
 """
 
 import json
@@ -13,7 +13,11 @@ from zeebra.races import Race
 from zeebra.schedule import JST
 from zeebra.tickets import TICKETS, ticket_probs
 
-KINDS = ("単勝", "複勝", "2連単", "2連複")
+KINDS = ("単勝", "複勝", "2連単", "2連複")  # 記録・集計する券種（変えない）
+# 通知する券種。締切5分前の単勝・複勝は票が少なく、確定までにオッズが大きく変わるので通知しない
+NOTIFY_KINDS = ("2連単", "2連複")
+MIN_PROB = 0.20  # 通知する買い目の的中確率の下限
+MIN_EV = 1.5  # 通知する買い目の「確率 × 締切前オッズ」がこの値より大きいこと
 
 
 def _ticket_key(ticket):
@@ -25,7 +29,7 @@ def _odds_value(raw):
     return float(raw[0]) if isinstance(raw, list) else float(raw)
 
 
-def find_picks(probs_by_kind, odds, threshold=1.05, stake_yen=100, max_picks=3, min_prob=0.10):
+def find_picks(probs_by_kind, odds, threshold=MIN_EV, stake_yen=100, max_picks=3, min_prob=MIN_PROB):
     """的中確率が min_prob 以上で、確率 * オッズ > threshold の買い目を期待値順に上限件数まで返す。"""
     picks = []
     for kind, probs in probs_by_kind.items():
@@ -60,7 +64,7 @@ def fit_notifier(train):
 def race_picks(model, race, odds):
     """通知ルールで選んだ1レース分の買い目。通知と ev の検証が同じ買い目になるよう、どちらもこれを使う。"""
     orders = model.orders([race])
-    return find_picks({kind: ticket_probs(orders, kind)[0] for kind in KINDS}, odds)
+    return find_picks({kind: ticket_probs(orders, kind)[0] for kind in NOTIFY_KINDS}, odds)
 
 
 def notifier(model, entries, send, on_predict=None):
@@ -105,7 +109,7 @@ def notifier(model, entries, send, on_predict=None):
 def format_message(day, venue, no, picks, scheduled_deadline=None, page_deadline=None):
     """1レース分の買い目候補を Discord 向けテキストに整形する。"""
     deadline = page_deadline or (scheduled_deadline[11:16] if scheduled_deadline else "不明")
-    lines = [f"[zeebra 検証用] {day} {int(venue):02d}場 {int(no)}R（締切 {deadline} / 展示・風波なし）"]
+    lines = [f"[zeebra] {day} {int(venue):02d}場 {int(no)}R（締切 {deadline} / 展示・風波なし）"]
     for p in picks:
         lines.append(
             f"- {p['kind']} {p['ticket']}: {p['yen']}円（確率 {p['prob']:.1%} / オッズ {p['odds']:.2f} / EV {p['ev']:.2f}）"

@@ -93,11 +93,11 @@ def test_Brierスコアとキャリブレーションの集計が正確である
 def test_evaluate_dayはML精度とEV検証と保存済みライブ予測を別々に集計する():
     model = FixedModel([0.5, 0.2, 0.09, 0.09, 0.06, 0.06])
     day_races = [
-        _race("261229", no=1, order=(1, 2, 3), payouts={"単勝": {(1,): 300}}),
+        _race("261229", no=1, order=(1, 2, 3), payouts={"単勝": {(1,): 300}, "2連複": {(1, 2): 300}}),
         _race("261229", no=2, order=(2, 1, 3), payouts={"単勝": {(2,): 400}}),
     ]
     prior = [0.5, 0.15, 0.1, 0.1, 0.08, 0.07]
-    odds_map = {("261229", 24, 1): {"単勝": {"1": 3.0}}}
+    odds_map = {("261229", 24, 1): {"2連複": {"1-2": 6.0}}}
     predictions = {
         ("261229", 24, 1): {
             "win_probs": [0.6, 0.1, 0.1, 0.1, 0.05, 0.05],
@@ -113,7 +113,7 @@ def test_evaluate_dayはML精度とEV検証と保存済みライブ予測を別�
     assert metric["live"]["back"] == 300 and metric["live"]["cost"] == 100
     assert metric["live_win_hit_rate"] == pytest.approx(1.0)
     assert {row["source"] for row in picks} == {"ev", "live"}
-    assert metric["ev_by_kind"]["単勝"] == {"bets": 1, "hits": 1, "cost": 100, "back": 300}
+    assert metric["ev_by_kind"]["2連複"] == {"bets": 1, "hits": 1, "cost": 100, "back": 300}
 
 
 def test_update_daily_metricsは増分更新し_後から予測が足された日だけ再計算する(tmp_path):

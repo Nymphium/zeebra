@@ -18,10 +18,12 @@ import pandas as pd
 import streamlit as st
 
 from zeebra.daily import format_day, load_jsonl
-from zeebra.notify import KINDS
+from zeebra.notify import KINDS, MIN_EV, MIN_PROB
 from zeebra.races import _extract
 from zeebra.schedule import JST, notifiable
 from zeebra.venue_info import VENUE_INFO, fetch_weather, parse_meetings
+
+RULE_LABEL = f"通知ルール（2連単・2連複、確率{MIN_PROB:.0%}以上・EV>{MIN_EV}）"
 
 
 def venue_label(venue):
@@ -420,7 +422,7 @@ def _render_race_detail(race, weather_by_venue):
             total_yen = sum(int(p.get("yen", 100)) for p in picks)
             st.caption(f"計 {total_yen:,}円（{len(picks)}点）")
         elif race["recorded"]:
-            st.caption("通知ルール（確率10%以上・EV>1.05）を満たす買い目はありません（見送り推奨）。")
+            st.caption(f"{RULE_LABEL}を満たす買い目はありません（見送り推奨）。")
         else:
             st.caption("オッズ未記録（締切5分前に取得して買い目を計算します）。")
 
@@ -544,9 +546,7 @@ def _show_venue_modal(venue, meeting, venue_races, weather):
             has_unrecorded_upcoming = any(not r["finished"] and not r["recorded"] for r in sorted_races)
             has_any_recorded = any(r["recorded"] for r in sorted_races)
             if has_recorded_upcoming or (has_any_recorded and not has_unrecorded_upcoming):
-                st.info(
-                    "現在の記録済みレースでは、通知ルール（確率10%以上・EV>1.05）を満たす買い目はありません（見送り推奨）。"
-                )
+                st.info(f"現在の記録済みレースでは、{RULE_LABEL}を満たす買い目はありません（見送り推奨）。")
                 if has_unrecorded_upcoming:
                     st.caption("未記録レースは各レース締切5分前に自動取得・計算します。")
             else:
@@ -946,7 +946,7 @@ def _render_today(data_dir, status, *, now=None):
         pick_meta_df = pd.DataFrame([item[2] for item in pick_entries])
         st.dataframe(_style_today_races(pick_display_df, pick_meta_df), hide_index=True, width="stretch")
     elif preds_today:
-        st.caption("通知ルール（確率10%以上・EV>1.05）を満たすEV候補はまだ出ていません。")
+        st.caption(f"{RULE_LABEL}を満たすEV候補はまだ出ていません。")
 
     st.subheader("本日のレース一覧")
     if all_today_venues:

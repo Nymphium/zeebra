@@ -62,7 +62,7 @@ def test_recordは記録して通知し_再起動しても重ねず_evはその�
     assert len(pred["win_probs"]) == 6
     [text] = sent
     header, *picks = text.splitlines()
-    assert header == "[zeebra 検証用] 20261230 24場 1R（締切 15:17 / 展示・風波なし）"
+    assert header == "[zeebra] 20261230 24場 1R（締切 15:17 / 展示・風波なし）"
     assert 1 <= len(picks) <= 3
     assert len(pred["picks"]) == len(picks)
     tickets = [pick.split(":")[0].split()[-1] for pick in picks]  # "- 2連単 1-3: 100円（…" の "1-3"
