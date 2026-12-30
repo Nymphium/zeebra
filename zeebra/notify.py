@@ -7,6 +7,7 @@
 import json
 import urllib.request
 from datetime import datetime
+from pathlib import Path
 
 from zeebra.model import fit
 from zeebra.races import Race
@@ -54,6 +55,21 @@ def find_picks(probs_by_kind, odds, threshold=MIN_EV, stake_yen=100, max_picks=3
                 )
     picks.sort(key=lambda p: -p["ev"])
     return picks[:max_picks]
+
+
+def notify_flag(data):
+    """このファイルがあるあいだは通知を送らない。ファイルで持つのは、動いている record を止めずに切り替えるため。"""
+    return Path(data) / "notify_off"
+
+
+def set_notify(data, on):
+    """通知をオン（on が真）かオフにする。すでにその状態でもエラーにしない。"""
+    flag = notify_flag(data)
+    if on:
+        flag.unlink(missing_ok=True)
+    else:
+        flag.parent.mkdir(parents=True, exist_ok=True)
+        flag.touch()
 
 
 def fit_notifier(train):

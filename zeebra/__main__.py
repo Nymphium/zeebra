@@ -12,7 +12,7 @@ from zeebra import bets
 from zeebra.daily import fetch_recent, update_daily_metrics
 from zeebra.ev import evaluate, load_odds, summarize
 from zeebra.model import fit, log_loss
-from zeebra.notify import fit_notifier, notifier, send_discord
+from zeebra.notify import fit_notifier, notifier, notify_flag, send_discord, set_notify
 from zeebra.odds import fetch_odds
 from zeebra.predictions import save_prediction
 from zeebra.races import _program, load
@@ -142,11 +142,6 @@ def ev_backtest():
         print(f"| {name} | {r['bets']} | {r['hits']} | {r['cost']} | {r['back']} | {roi} |")
 
 
-def _notify_off():
-    # ファイルの有無で持つのは、動いている record を止めずに通知を切り替えるため
-    return DATA / "notify_off"
-
-
 def _make_on_odds(day, program_text, webhook, lead_minutes=5):
     """締切前オッズごとに予測を保存し、Webhook があれば買い目を通知する関数。"""
     try:
@@ -176,7 +171,7 @@ def _make_on_odds(day, program_text, webhook, lead_minutes=5):
             )
 
         return notifier(
-            model, _program(program_text), send, on_predict=on_predict, enabled=lambda: not _notify_off().exists()
+            model, _program(program_text), send, on_predict=on_predict, enabled=lambda: not notify_flag(DATA).exists()
         )
     except Exception as err:  # noqa: BLE001 - 予測用モデルの準備に失敗しても、取り直せない当日のオッズは記録する
         print(f"predict/notify disabled: {type(err).__name__}: {' '.join(str(err).split())}", flush=True)
@@ -228,12 +223,9 @@ def _run_cli(argv):
         case ["final", day]:
             run_final(parse_schedule(load_program(day, DATA), day), DATA / "odds" / "final")
         case ["notify", *rest] if rest in ([], ["on"], ["off"]):
-            if rest == ["off"]:
-                _notify_off().parent.mkdir(parents=True, exist_ok=True)
-                _notify_off().touch()
-            elif rest == ["on"]:
-                _notify_off().unlink(missing_ok=True)
-            print("notify off" if _notify_off().exists() else "notify on")
+            if rest:
+                set_notify(DATA, rest == ["on"])
+            print("notify off" if notify_flag(DATA).exists() else "notify on")
         case _:
             sys.exit(__doc__)
 

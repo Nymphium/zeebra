@@ -23,7 +23,7 @@ uv run pytest
 
 `record` は起動時に `data/` にある当日より前の成績で締切前モデルを学習し、オッズを記録するたびに予測確率と買い目を `data/predictions/YYYYMMDD.jsonl` に追記する。環境変数 `DISCORD_WEBHOOK_URL` があると、あわせて通知ルールに合う買い目を Discord に送る。公式ページの締切予定が番組表より遅くて取り直すことになった早すぎる記録と、ページの締切を過ぎてから取れた記録は対象にしない。送信に失敗したときは理由を1行出力し、送り直さずに予測ログとオッズの記録を続ける。
 
-`data/notify_off` があるあいだは Discord に送らない（`notify off` で作り、`notify on` で消す）。通知のたびに確かめるので、`record` を動かしたまま切り替えられる。止めているあいだも予測と買い目は `data/predictions/` に残り、`notified` は `false` になる。
+`data/notify_off` があるあいだは Discord に送らない（`notify off` で作り、`notify on` で消す）。通知のたびに確かめるので、`record` を動かしたまま切り替えられる。止めているあいだも予測と買い目は `data/predictions/` に残り、`notified` は `false` になる。ダッシュボードのサイドバーのスイッチでも切り替えられる。ダッシュボードには認証がないので、LAN 内の誰でも切り替えられる。
 
 ### オッズを記録する時点
 

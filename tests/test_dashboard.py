@@ -1725,3 +1725,34 @@ def test_本日の開催場は開始時刻順の縦積みタイムラインと�
     dialogs = [child for child in at._tree[2].children.values() if getattr(child, "type", None) == "dialog"]
     assert len(dialogs) == 1
     assert dialogs[0].proto.dialog.title == "06 浜名湖 — 浜名湖デイカップ"
+
+
+def test_通知スイッチの操作でnotify_offが作られ_消える(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
+    at = AppTest.from_file(APP_PATH).run(timeout=15)
+    assert not at.exception
+    assert at.toggle(key="notify_on").value is True
+    at.toggle(key="notify_on").set_value(False).run(timeout=15)
+    assert not at.exception
+    assert (tmp_path / "notify_off").exists()
+    assert at.toggle(key="notify_on").value is False
+    at.toggle(key="notify_on").set_value(True).run(timeout=15)
+    assert not at.exception
+    assert not (tmp_path / "notify_off").exists()
+    assert at.toggle(key="notify_on").value is True
+
+
+def test_通知スイッチはファイルの状態を表示し_描画だけでは書き換えない(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
+    flag = tmp_path / "notify_off"
+    flag.touch()
+    at = AppTest.from_file(APP_PATH).run(timeout=15)
+    assert at.toggle(key="notify_on").value is False
+    flag.unlink()
+    at.run(timeout=15)
+    assert at.toggle(key="notify_on").value is True
+    assert not flag.exists()
+    flag.touch()
+    at.run(timeout=15)
+    assert at.toggle(key="notify_on").value is False
+    assert flag.exists()

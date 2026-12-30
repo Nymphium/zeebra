@@ -18,7 +18,7 @@ import pandas as pd
 import streamlit as st
 
 from zeebra.daily import format_day, load_jsonl
-from zeebra.notify import KINDS, MIN_EV, MIN_PROB
+from zeebra.notify import KINDS, MIN_EV, MIN_PROB, notify_flag, set_notify
 from zeebra.races import _extract
 from zeebra.schedule import JST, notifiable
 from zeebra.venue_info import VENUE_INFO, fetch_weather, parse_meetings
@@ -1503,6 +1503,22 @@ def _render_ops(data_dir, status, df):
         st.dataframe(show, hide_index=True, width="stretch")
 
 
+def _apply_notify_toggle(data_dir):
+    set_notify(data_dir, st.session_state["notify_on"])
+
+
+def _render_notify_toggle(data_dir):
+    # 表示のたびにファイルの状態へ合わせる（CLI や別の画面での切り替えを映す）
+    st.session_state["notify_on"] = not notify_flag(data_dir).exists()
+    st.sidebar.toggle(
+        "Discord 通知",
+        key="notify_on",
+        on_change=_apply_notify_toggle,
+        args=(data_dir,),
+        help="オフのあいだもオッズの記録と予測は続く",
+    )
+
+
 def main():
     st.set_page_config(page_title="zeebra ダッシュボード", layout="wide")
     data_dir = _data_dir()
@@ -1513,6 +1529,7 @@ def main():
     df = _daily_dataframe(daily_rows)
 
     st.title("zeebra モニタ")
+    _render_notify_toggle(data_dir)
     if st.sidebar.button("再読み込み"):
         st.cache_data.clear()
         st.rerun()
