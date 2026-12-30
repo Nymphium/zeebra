@@ -893,8 +893,9 @@ def _render_today(data_dir, status, *, now=None):
         def _venue_sort_key(venue):
             v_rows = rows_by_venue.get(venue, [])
             all_finished = bool(v_rows) and all(r["finished"] for r in v_rows)
+            has_upcoming_hot = any(r["picks"] and not r["finished"] for r in v_rows)
             start_dt, _ = venue_bounds[venue]
-            return (all_finished, start_dt or _MAX_DT, venue)
+            return (all_finished, not has_upcoming_hot, start_dt or _MAX_DT, venue)
 
         active_venues = sorted(active_venues_set, key=_venue_sort_key)
 
@@ -970,9 +971,11 @@ def _render_today(data_dir, status, *, now=None):
 
     st.subheader("本日のレース一覧")
     if all_today_venues:
-        st.caption(f"全{len(all_today_venues)}場を横断した締切時刻順タイムライン（行クリックで1レース詳細）")
+        st.caption(
+            f"全{len(all_today_venues)}場。これからのアツいレースを先頭に、ほかは締切時刻順（行クリックで1レース詳細）"
+        )
     else:
-        st.caption("全場を横断した締切時刻順タイムライン（行クリックで1レース詳細）")
+        st.caption("全場。これからのアツいレースを先頭に、ほかは締切時刻順（行クリックで1レース詳細）")
 
     if not today_rows:
         st.caption("本日の番組表・予測データはまだありません。")
@@ -985,6 +988,7 @@ def _render_today(data_dir, status, *, now=None):
     filtered_rows = [
         r for r in today_rows if (not only_hot or bool(r["hot_level"])) and (not hide_finished or not r["finished"])
     ]
+    filtered_rows.sort(key=lambda r: r["finished"] or not r["hot_level"])
     if not filtered_rows:
         st.caption("条件に一致するレースはありません。")
         return

@@ -1138,7 +1138,10 @@ def test_開催場カードのボタン押下でモーダルにどこに何枚�
     assert at.button(key="venue_card_24").label == "かけ方を見る"
     assert at.button(key="venue_card_22").label == "かけ方を見る"
     assert "selected_venue" not in at.session_state
-    assert any("全3場を横断した締切時刻順タイムライン（行クリックで1レース詳細）" in c.value for c in at.caption)
+    assert any(
+        "全3場。これからのアツいレースを先頭に、ほかは締切時刻順（行クリックで1レース詳細）" in c.value
+        for c in at.caption
+    )
     timeline_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
     assert timeline_el.value["レース名"].to_list() == [
         "唐津2R特賞",
@@ -1706,7 +1709,9 @@ def test_開催場タイムラインHTMLはバー色分けと現在時刻赤ラ�
     assert 'data-role="timeline-now"' in finished_html
 
 
-def test_本日の開催場は開始時刻順の縦積みタイムラインと現在時刻赤ラインとモーダル起動を描画する(tmp_path, monkeypatch):
+def test_本日の開催場はアツい場を先頭にほかは開始時刻順の縦積みタイムラインと現在時刻赤ラインとモーダル起動を描画する(
+    tmp_path, monkeypatch
+):
     now = datetime(2026, 12, 30, 14, 30, tzinfo=JST)
     today = "20261230"
 
@@ -1730,8 +1735,8 @@ def test_本日の開催場は開始時刻順の縦積みタイムラインと�
 
     # 並び順の検証ポイント:
     # - 23 唐津: モーニング 08:30〜14:00 (14:30 時点で全終了 -> 一番下、opacity: 0.55)
-    # - 18 徳山: モーニング 08:45〜14:50 (次Rは 14:50 でデイの 14:40 より遅いが、開始 08:45 なので 1番目)
-    # - 06 浜名湖: デイ 10:30〜16:30 (12 住之江と同刻開始だが場コード 06 < 12 なので 2番目・EVあり)
+    # - 06 浜名湖: デイ 10:30〜16:30 (これからのアツいレースがあるので 1番目)
+    # - 18 徳山: モーニング 08:45〜14:50 (開始が早いので、アツくない場の中では先頭の 2番目)
     # - 12 住之江: デイ 10:30〜16:20 (3番目、XSS文字入りタイトル)
     # - 24 大村: ナイター 15:15〜20:40 (4番目)
     meetings = {
@@ -1779,12 +1784,12 @@ def test_本日の開催場は開始時刻順の縦積みタイムラインと�
     for tick in ("08:00", "11:00", "14:00", "17:00", "20:00", "22:00"):
         assert tick in scale_blocks[0]
 
-    # 縦積みタイムラインの並び順: 18 徳山 -> 06 浜名湖 -> 12 住之江 -> 24 大村 -> 23 唐津(全終了)
+    # 縦積みタイムラインの並び順: 06 浜名湖 -> 18 徳山 -> 12 住之江 -> 24 大村 -> 23 唐津(全終了)
     venue_blocks = [m.value for m in at.markdown if 'data-role="timeline-track"' in m.value]
     assert len(venue_blocks) == 5
     expected_headers = [
-        "18 徳山（山口県） / 第1日",
         "06 浜名湖（静岡県） / 第4日",
+        "18 徳山（山口県） / 第1日",
         "12 住之江（大阪府） / 第2日",
         "24 大村（長崎県） / 第3日",
         "23 唐津（佐賀県） / 最終日",
@@ -1798,8 +1803,8 @@ def test_本日の開催場は開始時刻順の縦積みタイムラインと�
     # XSS エスケープと色分けと全終了ミュートの確認
     assert "<img " not in venue_blocks[2]
     assert "&lt;img src=x onerror=alert(1)&gt; 住之江デイレース" in venue_blocks[2]
-    assert "background: #f97316;" in venue_blocks[1]
-    assert "background: #3b82f6;" in venue_blocks[0]
+    assert "background: #f97316;" in venue_blocks[0]
+    assert "background: #3b82f6;" in venue_blocks[1]
     assert "background: #9ca3af;" in venue_blocks[4]
     assert "opacity: 0.55;" in venue_blocks[4]
     assert "（終了）" in venue_blocks[4]
@@ -1813,6 +1818,67 @@ def test_本日の開催場は開始時刻順の縦積みタイムラインと�
     dialogs = [child for child in at._tree[2].children.values() if getattr(child, "type", None) == "dialog"]
     assert len(dialogs) == 1
     assert dialogs[0].proto.dialog.title == "06 浜名湖 — 浜名湖デイカップ"
+
+
+def _render_hot_order_app(tmp_path, monkeypatch, races, hot_keys):
+    """races: (場, R, 締切の時, レース名)。現在時刻は 12:00 で、1行目を選んだ状態で当日モニタを描画する。"""
+    today = "20261230"
+    (tmp_path / f"b{today[2:]}.lzh").write_bytes(b"placeholder")
+    pick = {"kind": "単勝", "ticket": "1", "yen": 100, "prob": 0.55, "odds": 2.2, "ev": 1.21}
+    _write_jsonl(
+        tmp_path / "predictions" / f"{today}.jsonl",
+        [
+            # captured_at のない行は通知対象外として読み飛ばされる
+            {"day": today, "venue": v, "no": n, "captured_at": "2026-12-30T08:00:00+09:00", "picks": [pick]}
+            for v, n in hot_keys
+        ],
+    )
+    details = [
+        RaceDetail(day=today, venue=v, no=n, title=title, deadline=datetime(2026, 12, 30, hour, tzinfo=JST))
+        for v, n, hour, title in races
+    ]
+    monkeypatch.setattr("zeebra.dashboard._extract", lambda _path: "dummy-program")
+    monkeypatch.setattr("zeebra.dashboard.parse_meetings", lambda _text, _day: ({}, details))
+
+    def _app(data_dir_str):
+        from datetime import datetime
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        import streamlit as st
+
+        from zeebra.dashboard import _render_today
+
+        original = st.dataframe
+
+        def select_first_row(data, **kwargs):
+            original(data, **kwargs)
+            return SimpleNamespace(selection=SimpleNamespace(rows=[0]))
+
+        with patch.object(st, "dataframe", select_first_row):
+            _render_today(Path(data_dir_str), {}, now=datetime.fromisoformat("2026-12-30T12:00:00+09:00"))
+
+    at = AppTest.from_function(_app, args=(str(tmp_path),)).run(timeout=15)
+    assert not at.exception
+    return at
+
+
+def test_レース一覧はこれからのアツいレースを先頭にして選んだ行の詳細を出す(tmp_path, monkeypatch):
+    races = [(23, 1, 13, "通常戦"), (23, 2, 14, "アツい戦"), (23, 3, 11, "終了アツ戦")]
+    at = _render_hot_order_app(tmp_path, monkeypatch, races, [(23, 2), (23, 3)])
+
+    table = next(d for d in at.dataframe if "注目EV" in d.value.columns)
+    assert table.value["レース名"].to_list() == ["アツい戦", "通常戦", "終了アツ戦"]
+    assert any(m.value == "#### 14:00 23 唐津 2R アツい戦" for m in at.markdown)
+
+
+def test_開催場はこれからのアツいレースがある場を先頭にし全終了の場は下のまま(tmp_path, monkeypatch):
+    races = [(22, 1, 10, "A早い"), (22, 2, 15, "A後"), (23, 1, 13, "B遅い"), (24, 1, 9, "C終了")]
+    at = _render_hot_order_app(tmp_path, monkeypatch, races, [(23, 1), (24, 1)])
+
+    cards = [m.value for m in at.markdown if 'id="venue-' in m.value]
+    assert [card.split('id="venue-')[1].split('"')[0] for card in cards] == ["23", "22", "24"]
 
 
 def test_通知スイッチの操作でnotify_offが作られ_消える(tmp_path, monkeypatch):
