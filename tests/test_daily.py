@@ -19,6 +19,7 @@ from zeebra.daily import (
     calibration_bins,
     evaluate_day,
     fetch_recent,
+    format_cumulative,
     load_jsonl,
     update_daily_metrics,
 )
@@ -412,3 +413,124 @@ def test_daily_CLIはfetchエラーがあれば保存後に非ゼロ終了し_40
     assert "daily done:" in capsys.readouterr().out
     saved = json.loads((tmp_path / "metrics/status.json").read_text())
     assert saved["fetch"]["errors"] == ["b261229.lzh: TimeoutError: timed out"]
+
+
+def _pick(source, yen, ev, back):
+    return {"day": "261230", "source": source, "yen": yen, "ev": ev, "hit": back > 0, "back": back}
+
+
+def _day(day, odds_races=0, live_races=0):
+    return {"day": day, "odds_races": odds_races, "live_races": live_races}
+
+
+CUMULATIVE_DAYS = [_day("261229"), _day("261230", odds_races=2), _day("261231", live_races=1)]
+
+
+def test_累計は出どころごとに賭け金で重みづけして記録開始日からまとめる():
+    picks = [
+        _pick("ev", 500, 1.6, 1150),
+        _pick("ev", 400, 1.8, 0),
+        _pick("ev", 600, 2.0, 0),
+        _pick("live", 1000, 3.0, 12500),
+        _pick("live", 100, 1.2, 0),
+    ]
+    assert format_cumulative(CUMULATIVE_DAYS, picks) == (
+        "[zeebra] 累計 2026-12-30〜2026-12-31（2日）\n"
+        "今の賭け方を全日に当てはめた場合: 3点 的中1 / 賭け金 1,500円 / 払戻 1,150円 / 回収率 76.7% / 通知時の見込み 181.3%\n"
+        "運用で出した買い目を全部買った場合: 2点 的中1 / 賭け金 1,100円 / 当選額 12,500円 / 回収率 1136.4% / 通知時の見込み 283.6%"
+    )
+
+
+def test_累計は買い目のない出どころを買い目なしとし_両方なければ何も返さない():
+    text = format_cumulative(CUMULATIVE_DAYS, [_pick("live", 100, 1.2, 0)])
+    assert text.splitlines()[1] == "今の賭け方を全日に当てはめた場合: 買い目なし"
+    text = format_cumulative(CUMULATIVE_DAYS, [_pick("ev", 100, 1.6, 0)])
+    assert text.splitlines()[2] == "運用で出した買い目を全部買った場合: 買い目なし"
+    assert format_cumulative(CUMULATIVE_DAYS, []) is None
+
+
+def test_通知ルールが変わるとオッズの記録がある日だけ評価し直す(tmp_path, monkeypatch):
+    base_races, _ = simulate(12, 1.0, 1.0)
+    days = ["261225", "261226", "261227", "261228", "261229"]
+    races = [replace(r, day=days[i % len(days)], venue=24, no=i + 1) for i, r in enumerate(base_races)]
+    race = next(r for r in races if r.day == "261228")
+    (tmp_path / "odds").mkdir()
+    row = {
+        "captured_at": "2026-12-28T15:12:00+09:00",
+        "day": "20261228",
+        "venue": 24,
+        "no": race.no,
+        "odds": {"2連複": {"1-2": 6.0}},
+        "scheduled_deadline": "2026-12-28T15:17:00+09:00",
+        "page_deadline": "15:17",
+    }
+    (tmp_path / "odds/20261228.jsonl").write_text(json.dumps(row, ensure_ascii=False) + "\n")
+
+    def run():
+        return update_daily_metrics(
+            data_dir=tmp_path,
+            lookback_days=2,
+            min_train_days=2,
+            fit_model=lambda train: FixedModel([0.5, 0.2, 0.1, 0.1, 0.05, 0.05]),
+            fit_full_model=None,
+            races=races,
+        )["updated_days"]
+
+    assert run() == ["261228", "261229"]
+    assert run() == []
+    monkeypatch.setattr("zeebra.daily.RULE", {"min_prob": 0.9})
+    assert run() == ["261228"]
+    saved = {r["day"]: r["rule"] for r in load_jsonl(tmp_path / "metrics/daily.jsonl")}
+    assert saved["261228"] == {"min_prob": 0.9}
+    assert saved["261229"] != {"min_prob": 0.9}
+
+
+def _run_daily(tmp_path, monkeypatch, picks, send):
+    monkeypatch.setattr(main, "DATA", tmp_path)
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", "https://example.com/hook")
+    monkeypatch.setattr(main, "fetch_recent", lambda days, data: {"errors": []})
+    status = {
+        "total_result_days": 1,
+        "latest_result_day": "261230",
+        "evaluated_days": 1,
+        "updated_days": [],
+        "odds_races": 1,
+        "prediction_races": 1,
+    }
+    monkeypatch.setattr(main, "update_daily_metrics", lambda data, **kwargs: status)
+    monkeypatch.setattr(main, "send_discord", send)
+    (tmp_path / "metrics").mkdir(exist_ok=True)
+    for name, rows in [("daily", CUMULATIVE_DAYS), ("picks", picks)]:
+        text = "".join(json.dumps(row) + "\n" for row in rows)
+        (tmp_path / f"metrics/{name}.jsonl").write_text(text)
+    assert main.daily() == status
+
+
+def test_dailyは累計を出力して送り_通知がオフなら出力だけする(tmp_path, monkeypatch, capsys):
+    sent = []
+    picks = [_pick("ev", 500, 1.6, 1150)]
+    _run_daily(tmp_path, monkeypatch, picks, lambda url, text: sent.append((url, text)))
+    [(url, text)] = sent
+    assert url == "https://example.com/hook"
+    assert text == format_cumulative(CUMULATIVE_DAYS, picks)
+    assert text in capsys.readouterr().out
+
+    (tmp_path / "notify_off").touch()
+    _run_daily(tmp_path, monkeypatch, picks, lambda url, text: sent.append((url, text)))
+    assert len(sent) == 1
+    assert text in capsys.readouterr().out
+
+
+def test_dailyは精算済みの買い目がなければ累計を出力も送信もしない(tmp_path, monkeypatch, capsys):
+    sent = []
+    _run_daily(tmp_path, monkeypatch, [], lambda url, text: sent.append(text))
+    assert sent == []
+    assert "累計" not in capsys.readouterr().out
+
+
+def test_dailyは累計の送信に失敗しても1行出力して正常に終わる(tmp_path, monkeypatch, capsys):
+    def fail(url, text):
+        raise RuntimeError("discord\ndown")
+
+    _run_daily(tmp_path, monkeypatch, [_pick("ev", 500, 1.6, 1150)], fail)
+    assert "summary notify error: RuntimeError: discord down\n" in capsys.readouterr().out

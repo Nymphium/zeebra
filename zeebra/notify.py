@@ -24,6 +24,16 @@ MIN_EV = 1.5  # 通知する買い目の「確率 × 締切前オッズ」がこ
 TARGET_PROFIT = 1000  # 的中したときの利益の目標（円）
 # 確定オッズ ÷ 締切5分前のオッズ の見込み。2026-12-30 に的中した6点の平均が 0.72。確定オッズの記録がたまったら見積もり直す
 FINAL_ODDS_RATIO = 0.7
+MAX_PICKS = 1  # 1レースに通知する点数。2点以上買うと、外れた分の賭け金で的中の利益が目標を下回る
+# 通知ルールの数値。daily は、これが変わった日を今のルールで評価し直す
+RULE = {
+    "kinds": list(NOTIFY_KINDS),
+    "min_prob": MIN_PROB,
+    "min_ev": MIN_EV,
+    "max_picks": MAX_PICKS,
+    "target_profit": TARGET_PROFIT,
+    "final_odds_ratio": FINAL_ODDS_RATIO,
+}
 
 
 def _ticket_key(ticket):
@@ -47,7 +57,7 @@ def target_stake(odds, profit=TARGET_PROFIT, ratio=FINAL_ODDS_RATIO):
     return math.ceil(round(profit / gain, 6) / 100) * 100
 
 
-def find_picks(probs_by_kind, odds, threshold=MIN_EV, max_picks=1, min_prob=MIN_PROB):
+def find_picks(probs_by_kind, odds, threshold=MIN_EV, max_picks=MAX_PICKS, min_prob=MIN_PROB):
     """的中確率が min_prob 以上で、確率 * オッズ > threshold の買い目を、確率の高い順（同じなら期待値順）に上限件数まで返す。
 
     賭け金は target_stake で決め、目標の利益に届かないオッズの買い目は含めない。

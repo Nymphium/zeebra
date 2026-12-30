@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from zeebra import bets
-from zeebra.daily import fetch_recent, update_daily_metrics
+from zeebra.daily import fetch_recent, format_cumulative, load_jsonl, update_daily_metrics
 from zeebra.ev import evaluate, load_odds, summarize
 from zeebra.model import fit, log_loss
 from zeebra.notify import fit_notifier, notifier, notify_flag, send_discord, set_notify
@@ -44,7 +44,23 @@ def daily(lookback_days=14, fetch_days=7):
         f"odds={status['odds_races']}R predictions={status['prediction_races']}R",
         flush=True,
     )
+    _report_cumulative()
     return status
+
+
+def _report_cumulative():
+    """記録を始めた日からの累計を出力し、通知がオンなら Discord にも送る。"""
+    metrics = DATA / "metrics"
+    text = format_cumulative(load_jsonl(metrics / "daily.jsonl"), load_jsonl(metrics / "picks.jsonl"))
+    if text is None:
+        return
+    print(text, flush=True)
+    webhook = os.environ.get("DISCORD_WEBHOOK_URL", "")
+    if webhook and not notify_flag(DATA).exists():
+        try:
+            send_discord(webhook, text)
+        except Exception as err:  # noqa: BLE001 - 通知の失敗で daily を失敗させない
+            print(f"summary notify error: {type(err).__name__}: {' '.join(str(err).split())}", flush=True)
 
 
 def plans(model, races):

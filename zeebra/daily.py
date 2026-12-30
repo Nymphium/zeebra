@@ -12,7 +12,7 @@ import numpy as np
 
 from zeebra.ev import load_odds, summarize
 from zeebra.model import fit, log_loss
-from zeebra.notify import KINDS, fit_notifier, race_picks
+from zeebra.notify import KINDS, RULE, fit_notifier, race_picks
 from zeebra.predictions import load_predictions
 from zeebra.races import load
 from zeebra.schedule import JST
@@ -263,6 +263,7 @@ def evaluate_day(day, model, day_races, lane_prior, odds_map=None, predictions=N
 
     metric = {
         "day": day,
+        "rule": RULE,
         "races": len(day_races),
         "win_hit_rate": blind_metrics["win_hit_rate"],
         "lane1_hit_rate": round(float(np.mean(first == 0)), 6),
@@ -314,10 +315,11 @@ def _target_days(
             if day in recent or odds_count > 0 or pred_count > 0:
                 targets.append(day)
             continue
-        # オッズ記録やライブ予測が後から増えた日、フルモデル未評価の日は再計算する
+        # オッズ記録やライブ予測が後から増えた日、通知ルールが変わった日、フルモデル未評価の日は再計算する
         if (
             prev.get("odds_races", 0) != odds_count
             or prev.get("live_races", 0) != pred_count
+            or (prev.get("odds_races", 0) > 0 and prev.get("rule") != RULE)
             or (require_full and not prev.get("full"))
         ):
             targets.append(day)
@@ -335,7 +337,7 @@ def update_daily_metrics(
     races=None,
     fetch_result=None,
 ):
-    """未評価・直近・オッズ/予測更新ありの日を評価し、data/metrics/ に保存する。"""
+    """未評価・直近・オッズ/予測更新あり・通知ルール変更の日を評価し、data/metrics/ に保存する。"""
     data_dir = Path(data_dir)
     metrics_dir = data_dir / "metrics"
     metrics_dir.mkdir(parents=True, exist_ok=True)
@@ -423,6 +425,29 @@ def update_daily_metrics(
     }
     _atomic_write_text(status_path, json.dumps(status, ensure_ascii=False, indent=2) + "\n")
     return status
+
+
+def format_cumulative(daily_rows, picks_rows):
+    """記録を始めた日からの累計を Discord 向けテキストにする。精算済みの買い目が1点もなければ None。"""
+    if not picks_rows:
+        return None
+    days = sorted(r["day"] for r in daily_rows if r.get("odds_races", 0) > 0 or r.get("live_races", 0) > 0)
+    lines = [f"[zeebra] 累計 {format_day(days[0])}〜{format_day(days[-1])}（{len(days)}日）"]
+    for source, label, back_label in (
+        ("ev", "今の賭け方を全日に当てはめた場合", "払戻"),
+        ("live", "運用で出した買い目を全部買った場合", "当選額"),
+    ):
+        rows = [r for r in picks_rows if r["source"] == source]
+        if not rows:
+            lines.append(f"{label}: 買い目なし")
+            continue
+        bets, hits, cost, back = _race_totals(rows)
+        expected = sum(r["yen"] * r["ev"] for r in rows) / cost
+        lines.append(
+            f"{label}: {bets}点 的中{hits} / 賭け金 {cost:,}円 / {back_label} {back:,}円 / "
+            f"回収率 {back / cost:.1%} / 通知時の見込み {expected:.1%}"
+        )
+    return "\n".join(lines)
 
 
 def format_day(day):

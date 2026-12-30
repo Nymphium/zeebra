@@ -8,7 +8,7 @@
 
 ```sh
 uv run python -m zeebra fetch 120   # 昨日までの120日分を data/ に取得（未公開日・一時エラーはスキップ）
-uv run python -m zeebra daily       # 直近7日の結果取得と、直近14日の ML 精度・EV 検証キャッシュ更新（data/metrics/）
+uv run python -m zeebra daily       # 直近7日の結果取得と、直近14日の ML 精度・EV 検証キャッシュ更新（data/metrics/）。最後に記録開始からの累計を出力し、設定時は Discord にも送る
 uv run python -m zeebra backtest    # 学習と、買い方の比較（2026-08-02以前の成績が data/ に必要）
 uv run python -m zeebra odds 20261229 24 1  # 1レース分の単勝・複勝・2連単・2連複オッズを data/odds/ に追記
 uv run python -m zeebra record      # 当日の各レースの締切5分前にオッズと予測を記録（data/odds/・data/predictions/）し、設定時は Discord に通知。締切60分前・15分前・2分前のオッズも記録する。そのあと確定オッズを data/odds/final/ に記録
@@ -43,7 +43,9 @@ uv run pytest
 
 ### 日次評価（daily）とダッシュボード
 
-`daily [評価日数] [取得日数]` は、未取得の結果（`b*.lzh` / `k*.lzh`）を同期してから、未評価・直近・オッズまたは予測ログが増えた日だけを再評価し、`data/metrics/`（`daily.jsonl`, `picks.jsonl`, `status.json`）に保存する。未公開の 404 はスキップし、404 以外の取得エラーがあった場合はキャッシュを更新したうえで非0終了する。評価する指標は1着 log-loss（対 艇番平均基準）、1着的中率（対 1号艇固定）、Brier score、3連単（120通り）log-loss、本命確率帯ごとのキャリブレーション、および EV 買い目・保存済みライブ予測の精算結果。
+`daily [評価日数] [取得日数]` は、未取得の結果（`b*.lzh` / `k*.lzh`）を同期してから、未評価・直近・オッズまたは予測ログが増えた日と、通知ルールの数値（`zeebra/notify.py` の `RULE`）が変わってオッズの記録がある日だけを再評価し、`data/metrics/`（`daily.jsonl`, `picks.jsonl`, `status.json`）に保存する。未公開の 404 はスキップし、404 以外の取得エラーがあった場合はキャッシュを更新したうえで非0終了する。評価する指標は1着 log-loss（対 艇番平均基準）、1着的中率（対 1号艇固定）、Brier score、3連単（120通り）log-loss、本命確率帯ごとのキャリブレーション、および EV 買い目・保存済みライブ予測の精算結果。
+
+`daily` は最後に、記録を始めた日からの累計を2行で出力する。1行目は今の通知ルールをオッズを記録した全日に当てはめた場合、2行目は記録処理がその場で出した買い目を全部買った場合。各行は点数・的中・賭け金・払戻（当選額）・回収率・通知時の見込み（確率 × 通知時のオッズを賭け金で重みづけした平均）。`DISCORD_WEBHOOK_URL` があり通知がオンなら Discord にも送る。
 
 ダッシュボード（`zeebra/dashboard.py`）は全期間の `.lzh` を再読み込みせず、`data/metrics/` と当日の番組表・JSONL だけを表示する。`.streamlit/config.toml` で `0.0.0.0:8501` にバインドしているため、LAN 内の他端末から `http://<ホストのIP>:8501` で開ける。ファイアウォールで遮断されている場合は `8501/tcp` を許可する。
 
