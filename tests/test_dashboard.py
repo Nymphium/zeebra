@@ -1150,8 +1150,7 @@ def test_開催場カードのボタン押下でモーダルにどこに何枚�
     assert at.button(key="venue_card_22").label == "かけ方を見る"
     assert "selected_venue" not in at.session_state
     assert any(
-        "全3場。これからのアツいレースを先頭に、ほかは締切時刻順（行クリックで1レース詳細、更新は再読み込み）"
-        in c.value
+        "全3場。これからのアツいレースを先頭に、ほかは締切時刻順（行クリックで1レース詳細）" in c.value
         for c in at.caption
     )
     timeline_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
@@ -1896,6 +1895,51 @@ def test_レース一覧はこれからのアツいレースを先頭にして�
     table = next(d for d in at.dataframe if "注目EV" in d.value.columns)
     assert table.value["レース名"].to_list() == ["アツい戦", "通常戦", "終了アツ戦"]
     assert any(m.value == "#### 14:00 23 唐津 2R アツい戦" for m in at.markdown)
+
+
+def test_選んだ行は並びが変わっても同じレースに付いていく():
+    from zeebra.dashboard import _follow_selection
+
+    before = [(23, 1), (23, 2), (24, 1)]
+    after = [(24, 1), (23, 1), (23, 2)]
+
+    assert _follow_selection([1], before, before) == [1]
+    assert _follow_selection([1], before, after) == [2]
+    assert _follow_selection([1], before, [(23, 1)]) == []
+    assert _follow_selection([], before, after) == []
+    assert _follow_selection([1], None, after) == [1]
+
+
+def test_並びが変わる描画でも詳細は選んだレースのまま(tmp_path, monkeypatch):
+    today = "20261230"
+    (tmp_path / f"b{today[2:]}.lzh").write_bytes(b"placeholder")
+    pick = {"kind": "単勝", "ticket": "1", "yen": 100, "prob": 0.55, "odds": 2.2, "ev": 1.21}
+    pred = {"day": today, "venue": 23, "no": 2, "captured_at": "2026-12-30T08:00:00+09:00", "picks": [pick]}
+    _write_jsonl(tmp_path / "predictions" / f"{today}.jsonl", [pred])
+    races = [
+        RaceDetail(day=today, venue=23, no=no, title=title, deadline=datetime(2026, 12, 30, hour, tzinfo=JST))
+        for no, hour, title in ((1, 13, "通常戦"), (2, 14, "アツい戦"))
+    ]
+    monkeypatch.setattr("zeebra.dashboard._extract", lambda _path: "dummy-program")
+    monkeypatch.setattr("zeebra.dashboard.parse_meetings", lambda _text, _day: ({}, races))
+
+    def _app(data_dir_str):
+        from datetime import datetime
+        from pathlib import Path
+
+        import streamlit as st
+
+        from zeebra.dashboard import _render_today
+
+        # 前回は締切順で先頭の「通常戦」を選んでいた。今回は「アツい戦」が先頭に来る
+        st.session_state["today_races_order"] = [(23, 1), (23, 2)]
+        st.session_state["today_races_table_all"] = {"selection": {"rows": [0], "columns": [], "cells": []}}
+        _render_today(Path(data_dir_str), {}, now=datetime.fromisoformat("2026-12-30T12:00:00+09:00"))
+
+    at = AppTest.from_function(_app, args=(str(tmp_path),)).run(timeout=15)
+
+    assert not at.exception
+    assert any(m.value == "#### 13:00 23 唐津 1R 通常戦" for m in at.markdown)
 
 
 def test_開催場はこれからのアツいレースがある場を先頭にし全終了の場は下のまま(tmp_path, monkeypatch):

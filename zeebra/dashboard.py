@@ -11,7 +11,6 @@ import re
 import subprocess
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 import altair as alt
 import numpy as np
@@ -837,50 +836,35 @@ REFRESH_SECONDS = 60
 TELEBOAT_URL = "https://ib.mbrace.or.jp/"
 
 
-def _load_today(data_dir, now):
-    """当日の番組表・記録・天候を読み、レースの行を組み立てる。"""
-    today = now.strftime("%Y%m%d")
-    meetings, race_details, program_error = _today_program(data_dir, today)
-    ordered_races = sorted(race_details, key=lambda r: (r.deadline, r.venue, r.no))
-    odds_today, odds_total_races = _today_records(data_dir / "odds", today, required_key="odds")
-    preds_today, preds_total_races = _today_records(data_dir / "predictions", today)
-    today_rows = _build_today_race_rows(race_details, meetings, odds_today, preds_today, now)
-    active_venues_set = set(meetings) | {r.venue for r in ordered_races}
-    weather_by_venue = _load_venue_weather(tuple(sorted(active_venues_set))) if active_venues_set else {}
-    return SimpleNamespace(
-        meetings=meetings,
-        program_error=program_error,
-        ordered_races=ordered_races,
-        odds_today=odds_today,
-        odds_total_races=odds_total_races,
-        preds_today=preds_today,
-        preds_total_races=preds_total_races,
-        today_rows=today_rows,
-        active_venues_set=active_venues_set,
-        weather_by_venue=weather_by_venue,
-    )
+def _follow_selection(rows, previous_keys, keys):
+    """前回の並びでの選択行を、今回の並びでの同じレースの行に直す。なくなっていれば選択なし。"""
+    if not rows or previous_keys is None:
+        return rows
+    key = previous_keys[rows[0]]
+    return [keys.index(key)] if key in keys else []
 
 
 @st.fragment(run_every=REFRESH_SECONDS)
-def _render_today_top(data_dir, status, now):
+def _render_today(data_dir, status, *, now=None):
     # 定期実行は最初の引数のまま呼び直されるので、now=None なら描くたびに現在時刻を取る
     if now is None:
         now = datetime.now(JST)
     today = now.strftime("%Y%m%d")
     today_short = today[2:]
-    loaded = _load_today(data_dir, now)
-    meetings, ordered_races, today_rows = loaded.meetings, loaded.ordered_races, loaded.today_rows
-    odds_today, odds_total_races = loaded.odds_today, loaded.odds_total_races
-    preds_today, preds_total_races = loaded.preds_today, loaded.preds_total_races
-    active_venues_set, weather_by_venue = loaded.active_venues_set, loaded.weather_by_venue
+    meetings, race_details, program_error = _today_program(data_dir, today)
+    ordered_races = sorted(race_details, key=lambda r: (r.deadline, r.venue, r.no))
+    odds_today, odds_total_races = _today_records(data_dir / "odds", today, required_key="odds")
+    preds_today, preds_total_races = _today_records(data_dir / "predictions", today)
+    today_rows = _build_today_race_rows(race_details, meetings, odds_today, preds_today, now)
 
-    if loaded.program_error:
-        st.warning(loaded.program_error)
+    if program_error:
+        st.warning(program_error)
 
     total_races = len(ordered_races)
     recorded_count = len(odds_today)
     remaining = [r for r in today_rows if not r["finished"] and not r["recorded"]]
     upcoming = [r for r in today_rows if not r["finished"]][:NEXT_DEADLINES]
+    active_venues_set = set(meetings) | {r.venue for r in ordered_races}
 
     c1, c2, c3, c4 = st.columns([1, 1, 1, 3])
     c1.metric("当日予定", f"{total_races} R" if total_races else "番組表なし")
@@ -911,6 +895,9 @@ def _render_today_top(data_dir, status, now):
             "まだ日次評価キャッシュがありません。`uv run python -m zeebra daily` を実行すると精度・収支が表示されます。"
         )
 
+    all_today_venues = active_venues_set | {r["venue"] for r in today_rows}
+
+    weather_by_venue = _load_venue_weather(tuple(sorted(active_venues_set))) if active_venues_set else {}
     if active_venues_set:
         races_by_venue = {}
         for r in ordered_races:
@@ -1007,24 +994,13 @@ def _render_today_top(data_dir, status, now):
     elif preds_today:
         st.caption(f"{RULE_LABEL}を満たすEV候補はまだ出ていません。")
 
-
-def _render_today(data_dir, status, *, now=None):
-    _render_today_top(data_dir, status, now)
-
-    # 一覧は選択を行の位置で持ち、並びが変わると詳細が別のレースになるので、自動更新しない
-    loaded = _load_today(data_dir, now or datetime.now(JST))
-    today_rows, weather_by_venue = loaded.today_rows, loaded.weather_by_venue
-    all_today_venues = loaded.active_venues_set | {r["venue"] for r in today_rows}
-
     st.subheader("本日のレース一覧")
     if all_today_venues:
         st.caption(
-            f"全{len(all_today_venues)}場。これからのアツいレースを先頭に、ほかは締切時刻順（行クリックで1レース詳細、更新は再読み込み）"
+            f"全{len(all_today_venues)}場。これからのアツいレースを先頭に、ほかは締切時刻順（行クリックで1レース詳細）"
         )
     else:
-        st.caption(
-            "全場。これからのアツいレースを先頭に、ほかは締切時刻順（行クリックで1レース詳細、更新は再読み込み）"
-        )
+        st.caption("全場。これからのアツいレースを先頭に、ほかは締切時刻順（行クリックで1レース詳細）")
 
     if not today_rows:
         st.caption("本日の番組表・予測データはまだありません。")
@@ -1065,6 +1041,16 @@ def _render_today(data_dir, status, *, now=None):
         "レース名": st.column_config.TextColumn("レース名", width="large"),
         "注目EV": st.column_config.TextColumn("注目EV", width="medium"),
     }
+    keys = [(r["venue"], r["no"]) for r in filtered_rows]
+    # 表の選択は行の位置なので、並びが変わったら同じレースの位置に書き換える
+    table_state = st.session_state.get("today_races_table_all")
+    if table_state:
+        selected = list(table_state["selection"]["rows"])
+        followed = _follow_selection(selected, st.session_state.get("today_races_order"), keys)
+        if followed != selected:
+            st.session_state["today_races_table_all"] = {"selection": {"rows": followed, "columns": [], "cells": []}}
+    st.session_state["today_races_order"] = keys
+
     event = st.dataframe(
         styled,
         hide_index=True,
@@ -1478,6 +1464,7 @@ def _count_recorded_races(data_dir_str):
     return tuple(counts)
 
 
+@st.fragment(run_every=REFRESH_SECONDS)
 def _render_ops(data_dir, status, df):
     today = datetime.now(JST).date()
     archive = _summarize_archive(data_dir, today)
