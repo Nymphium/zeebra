@@ -519,53 +519,57 @@ def test_本日の開催場とこれからのレースと天候とレース名�
 def test_次の締切のHTMLは判定状況とカードへのリンクを出し番組表の文字をエスケープする():
     from zeebra.dashboard import _next_deadline_html
 
-    row = {
-        "venue": 23,
-        "no": 8,
-        "deadline_str": "13:41",
-        "race_title": "予選特賞",
-        "recorded": False,
-        "picks": [],
-        "ev_label": "-",
-    }
+    base = {"race_title": "予選特賞", "recorded": False, "picks": [], "ev_label": "-"}
+    rows = [
+        base | {"venue": 23, "no": 8, "deadline_str": "13:41"},
+        base
+        | {
+            "venue": 24,
+            "no": 2,
+            "deadline_str": "13:45",
+            "recorded": True,
+            "picks": [{}],
+            "ev_label": "🔥🔥 1.52 (1点)",
+        },
+        base | {"venue": 22, "no": 3, "deadline_str": "13:50", "recorded": True, "race_title": "<b>x</b>"},
+    ]
 
-    unrecorded = _next_deadline_html(row, True)
-    assert "13:41" in unrecorded
-    assert 'href="#venue-23">23 唐津 8R 予選特賞</a>' in unrecorded
-    assert "判定前" in unrecorded
+    shown = _next_deadline_html(rows, {23, 22})
 
-    picked = _next_deadline_html(row | {"recorded": True, "picks": [{}], "ev_label": "🔥🔥 1.52 (1点)"}, True)
-    assert "🔥🔥 1.52 (1点)" in picked
+    expected = [
+        "13:41",
+        'href="#venue-23">23 唐津 8R 予選特賞</a>',
+        "判定前",
+        "13:45",
+        "24 大村 2R 予選特賞",
+        "🔥🔥 1.52 (1点)",
+        "13:50",
+        'href="#venue-22">22 福岡 3R &lt;b&gt;x&lt;/b&gt;</a>',
+        "見送り",
+    ]
+    positions = [shown.index(text) for text in expected]
+    assert positions == sorted(positions)
+    assert 'href="#venue-24"' not in shown
+    assert "<b>" not in shown
+    assert "なし" in _next_deadline_html([], {23})
 
-    assert "見送り" in _next_deadline_html(row | {"recorded": True}, True)
 
-    no_card = _next_deadline_html(row, False)
-    assert "23 唐津 8R 予選特賞" in no_card
-    assert "<a " not in no_card
-
-    escaped = _next_deadline_html(row | {"race_title": "<b>x</b>"}, True)
-    assert "<b>" not in escaped
-    assert "&lt;b&gt;x&lt;/b&gt;" in escaped
-
-
-def test_次の締切は記録済みでも終了していない最初のレースを出し残りがなければなし(tmp_path, monkeypatch):
+def test_次の締切は終了していないレースを締切順に3件出し残りがなければなし(tmp_path, monkeypatch):
     now = datetime.now(JST)
     today = now.strftime("%Y%m%d")
-    d1 = now + timedelta(minutes=3)
-    d2 = now + timedelta(minutes=30)
     (tmp_path / f"b{today[2:]}.lzh").write_bytes(b"placeholder")
     pred = {
         "captured_at": now.isoformat(timespec="seconds"),
         "day": today,
         "venue": 23,
         "no": 1,
-        "scheduled_deadline": d1.isoformat(timespec="seconds"),
+        "scheduled_deadline": (now + timedelta(minutes=3)).isoformat(timespec="seconds"),
         "picks": [{"kind": "単勝", "ticket": "1", "yen": 100, "prob": 0.58, "odds": 2.1, "ev": 1.22}],
     }
     _write_jsonl(tmp_path / "predictions" / f"{today}.jsonl", [pred])
     races = [
-        RaceDetail(day=today, venue=23, no=1, title="朝1戦", deadline=d1),
-        RaceDetail(day=today, venue=23, no=2, title="予選特賞", deadline=d2),
+        RaceDetail(day=today, venue=23, no=no, title=f"{no}戦目", deadline=now + timedelta(minutes=minutes))
+        for no, minutes in ((1, 3), (2, 30), (3, 40), (4, 50))
     ]
     monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
     monkeypatch.setattr("zeebra.races._extract", lambda _path: "dummy-program")
@@ -577,7 +581,8 @@ def test_次の締切は記録済みでも終了していない最初のレー�
         return next(e.proto.body for e in at.get("html") if "次の締切" in e.proto.body)
 
     shown = next_html()
-    assert "23 唐津 1R 朝1戦" in shown
+    assert all(f"23 唐津 {no}R {no}戦目" in shown for no in (1, 2, 3))
+    assert "4戦目" not in shown
     assert "🔥🔥 1.22 (1点)" in shown
 
     (tmp_path / f"b{today[2:]}.lzh").unlink()

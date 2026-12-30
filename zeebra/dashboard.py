@@ -771,12 +771,11 @@ def _venue_card_html(
     return f'<div style="{wrapper_style}">{line1}{line2}{line3}{line4}</div>'
 
 
-def _next_deadline_html(row, has_card):
-    label = '<div style="font-size: 0.875rem;">次の締切</div>'
-    if row is None:
-        return f'{label}<div style="font-size: 2.25rem;">なし</div>'
-    race = f"{venue_label(row['venue'])} {row['no']}R {row['race_title']}".strip()
-    race = html.escape(race)
+NEXT_DEADLINES = 3
+
+
+def _next_deadline_line(row, has_card, time_style):
+    race = html.escape(f"{venue_label(row['venue'])} {row['no']}R {row['race_title']}".strip())
     if has_card:
         race = f'<a style="color: inherit;" href="#venue-{row["venue"]}">{race}</a>'
     if row["picks"]:
@@ -784,11 +783,21 @@ def _next_deadline_html(row, has_card):
     else:
         status = "見送り" if row["recorded"] else "判定前"
     return (
-        f"{label}"
         '<div style="display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 0.75rem; '
         'overflow-wrap: anywhere;">'
-        f'<span style="font-size: 2.25rem;">{row["deadline_str"]}</span><span>{race}</span><span>{status}</span>'
+        f'<span style="{time_style}">{row["deadline_str"]}</span><span>{race}</span><span>{status}</span>'
         "</div>"
+    )
+
+
+def _next_deadline_html(rows, card_venues):
+    label = '<div style="font-size: 0.875rem;">次の締切</div>'
+    if not rows:
+        return f'{label}<div style="font-size: 2.25rem;">なし</div>'
+    later_style = "font-size: 1rem; font-variant-numeric: tabular-nums;"
+    return label + "".join(
+        _next_deadline_line(row, row["venue"] in card_venues, later_style if i else "font-size: 2.25rem;")
+        for i, row in enumerate(rows)
     )
 
 
@@ -838,7 +847,7 @@ def _render_today(data_dir, status, *, now=None):
     total_races = len(ordered_races)
     recorded_count = len(odds_today)
     remaining = [r for r in today_rows if not r["finished"] and not r["recorded"]]
-    nxt = next((r for r in today_rows if not r["finished"]), None)
+    upcoming = [r for r in today_rows if not r["finished"]][:NEXT_DEADLINES]
     active_venues_set = set(meetings) | {r.venue for r in ordered_races}
 
     c1, c2, c3, c4 = st.columns([1, 1, 1, 3])
@@ -846,7 +855,7 @@ def _render_today(data_dir, status, *, now=None):
     c2.metric("オッズ記録済", f"{recorded_count} R")
     c3.metric("残り予定", f"{len(remaining)} R")
     with c4:
-        st.html(_next_deadline_html(nxt, nxt is not None and nxt["venue"] in active_venues_set))
+        st.html(_next_deadline_html(upcoming, active_venues_set))
 
     if total_races:
         st.progress(
