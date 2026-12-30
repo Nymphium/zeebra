@@ -81,6 +81,15 @@ def notifiable(row, lead_minutes=5):
     return before_close and _row_retake_at(row, lead_minutes) is None
 
 
+def is_final(row, settle_minutes=5):
+    """保存した行が確定オッズかどうか。ページの締切予定から settle_minutes 分以上たって取れた行だけを確定とする。"""
+    # 番組表より実際の締切が遅い日は、番組表の時刻だけで判断すると発売中のオッズを確定にしてしまう
+    closes = _page_time(row["day"], row.get("page_deadline"))
+    return closes is not None and datetime.fromisoformat(row["captured_at"]) >= closes + timedelta(
+        minutes=settle_minutes
+    )
+
+
 def _recorded(out_dir, day, lead_minutes):
     """その日の JSONL から (取り直しの要らない (場, レース) の集合, 早すぎる行しかないレース → 取り直す時刻) を返す。"""
     path = Path(out_dir) / f"{day}.jsonl"
@@ -159,7 +168,7 @@ def run_schedule(
             sleep(wait)
         if now() >= deadline:
             continue
-        label = f"{race.day} v{race.venue:02d} {race.no}R"
+        label = f"{race.day} v{race.venue:02d} {race.no}R -{lead_minutes}m"
         try:
             row = fetch(race.day, race.venue, race.no, out_dir=out_dir, scheduled_deadline=race.deadline.isoformat())
             # 再起動後の判断と食い違わないよう、取り直しも通知も保存した行の時刻で決める
@@ -180,3 +189,63 @@ def run_schedule(
                     on_odds(race.day, race.venue, race.no, row["odds"], row.get("scheduled_deadline"), page_deadline)
                 except Exception as err:  # noqa: BLE001 - 通知の失敗で記録を止めない
                     print(f"notify error {label}: {type(err).__name__}: {' '.join(str(err).split())}", flush=True)
+
+
+def run_final(
+    races,
+    out_dir=Path("data/odds/final"),
+    settle_minutes=5,
+    gap_seconds=1.0,
+    now=lambda: datetime.now(JST),
+    sleep=time.sleep,
+    fetch=fetch_odds,
+):
+    """各レースの確定オッズを、締切の settle_minutes 分後以降に1回ずつ記録する。確定の行があるレースは飛ばす。
+
+    ページの締切予定が番組表より遅くて早すぎた行は残し、ページの締切の settle_minutes 分後に取り直す。
+    """
+    settle = timedelta(minutes=settle_minutes)
+    done = set()  # (開催日, 場, レース)
+    for day in {race.day for race in races}:
+        path = Path(out_dir) / f"{day}.jsonl"
+        if not path.exists():
+            continue
+        with path.open(encoding="utf-8") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                    if is_final(row, settle_minutes):
+                        done.add((day, int(row["venue"]), int(row["no"])))
+                except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                    continue
+    queue = [  # (取得する時刻, 並び順, レース)
+        (race.deadline + settle, order, race)
+        for order, race in enumerate(races)
+        if (race.day, race.venue, race.no) not in done
+    ]
+    heapq.heapify(queue)
+    last_fetch = None
+    while queue:
+        target, order, race = heapq.heappop(queue)
+        wait = (target - now()).total_seconds()
+        if last_fetch is not None:
+            wait = max(wait, gap_seconds - (now() - last_fetch).total_seconds())
+        if wait > 0:
+            sleep(wait)
+        label = f"{race.day} v{race.venue:02d} {race.no}R"
+        started = now()
+        try:
+            row = fetch(race.day, race.venue, race.no, out_dir=out_dir, scheduled_deadline=race.deadline.isoformat())
+            final = is_final(row, settle_minutes)
+            page_deadline = row.get("page_deadline")
+            closes = _page_time(race.day, page_deadline)
+        except Exception as err:  # noqa: BLE001 - 1レースの失敗で後続レースを止めない
+            print(f"final error {label}: {err}", flush=True)
+        else:
+            if final:
+                print(f"final recorded {label}", flush=True)
+            # 取得した時刻より後にだけ入れ直し、同じレースを取り続けないようにする
+            elif closes is not None and closes + settle > started:
+                heapq.heappush(queue, (closes + settle, order, race))
+                print(f"final too early {label}: page deadline {page_deadline}", flush=True)
+        last_fetch = now()

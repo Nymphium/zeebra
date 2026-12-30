@@ -18,10 +18,14 @@ import pandas as pd
 import streamlit as st
 
 from zeebra.daily import format_day, load_jsonl
-from zeebra.notify import KINDS
+from zeebra.ev import load_odds
+from zeebra.notify import KINDS, MIN_EV, MIN_PROB, notify_flag, set_notify
+from zeebra.predictions import load_predictions
 from zeebra.races import _extract
 from zeebra.schedule import JST, notifiable
 from zeebra.venue_info import VENUE_INFO, fetch_weather, parse_meetings
+
+RULE_LABEL = f"通知ルール（2連単・2連複、確率{MIN_PROB:.0%}以上・EV>{MIN_EV}）"
 
 
 def venue_label(venue):
@@ -420,7 +424,7 @@ def _render_race_detail(race, weather_by_venue):
             total_yen = sum(int(p.get("yen", 100)) for p in picks)
             st.caption(f"計 {total_yen:,}円（{len(picks)}点）")
         elif race["recorded"]:
-            st.caption("通知ルール（確率10%以上・EV>1.05）を満たす買い目はありません（見送り推奨）。")
+            st.caption(f"{RULE_LABEL}を満たす買い目はありません（見送り推奨）。")
         else:
             st.caption("オッズ未記録（締切5分前に取得して買い目を計算します）。")
 
@@ -544,9 +548,7 @@ def _show_venue_modal(venue, meeting, venue_races, weather):
             has_unrecorded_upcoming = any(not r["finished"] and not r["recorded"] for r in sorted_races)
             has_any_recorded = any(r["recorded"] for r in sorted_races)
             if has_recorded_upcoming or (has_any_recorded and not has_unrecorded_upcoming):
-                st.info(
-                    "現在の記録済みレースでは、通知ルール（確率10%以上・EV>1.05）を満たす買い目はありません（見送り推奨）。"
-                )
+                st.info(f"現在の記録済みレースでは、{RULE_LABEL}を満たす買い目はありません（見送り推奨）。")
                 if has_unrecorded_upcoming:
                     st.caption("未記録レースは各レース締切5分前に自動取得・計算します。")
             else:
@@ -771,6 +773,36 @@ def _venue_card_html(
     return f'<div style="{wrapper_style}">{line1}{line2}{line3}{line4}</div>'
 
 
+NEXT_DEADLINES = 3
+
+
+def _next_deadline_cells(row, has_card, time_style):
+    race = html.escape(f"{venue_label(row['venue'])} {row['no']}R {row['race_title']}".strip())
+    if has_card:
+        race = f'<a style="color: inherit;" href="#venue-{row["venue"]}">{race}</a>'
+    if row["picks"]:
+        status = row["ev_label"]
+    else:
+        status = "見送り" if row["recorded"] else "判定前"
+    return (
+        f'<span style="text-align: right; font-variant-numeric: tabular-nums; {time_style}">{row["deadline_str"]}</span>'
+        '<div style="display: flex; flex-wrap: wrap; column-gap: 0.75rem; min-width: 0; overflow-wrap: anywhere;">'
+        f"<span>{race}</span><span>{status}</span></div>"
+    )
+
+
+def _next_deadline_html(rows, card_venues):
+    label = '<div style="font-size: 0.875rem;">次の締切</div>'
+    if not rows:
+        return f'{label}<div style="font-size: 2.25rem;">なし</div>'
+    cells = "".join(
+        _next_deadline_cells(row, row["venue"] in card_venues, "font-size: 1rem;" if i else "font-size: 2.25rem;")
+        for i, row in enumerate(rows)
+    )
+    grid = "display: grid; grid-template-columns: max-content 1fr; column-gap: 0.75rem; align-items: baseline;"
+    return f'{label}<div style="{grid}">{cells}</div>'
+
+
 def _build_pick_entries(rows):
     pick_entries = []
     for row in rows:
@@ -800,7 +832,21 @@ def _build_pick_entries(rows):
     return pick_entries
 
 
+REFRESH_SECONDS = 60
+TELEBOAT_URL = "https://ib.mbrace.or.jp/"
+
+
+def _follow_selection(rows, previous_keys, keys):
+    """前回の並びでの選択行を、今回の並びでの同じレースの行に直す。なくなっていれば選択なし。"""
+    if not rows or previous_keys is None:
+        return rows
+    key = previous_keys[rows[0]]
+    return [keys.index(key)] if key in keys else []
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
 def _render_today(data_dir, status, *, now=None):
+    # 定期実行は最初の引数のまま呼び直されるので、now=None なら描くたびに現在時刻を取る
     if now is None:
         now = datetime.now(JST)
     today = now.strftime("%Y%m%d")
@@ -817,18 +863,15 @@ def _render_today(data_dir, status, *, now=None):
     total_races = len(ordered_races)
     recorded_count = len(odds_today)
     remaining = [r for r in today_rows if not r["finished"] and not r["recorded"]]
-    if remaining:
-        nxt = remaining[0]
-        title_part = f" {nxt['race_title']}" if nxt["race_title"] else ""
-        next_deadline = f"{nxt['deadline_str']} ({venue_label(nxt['venue'])} {nxt['no']}R{title_part})"
-    else:
-        next_deadline = "なし"
+    upcoming = [r for r in today_rows if not r["finished"]][:NEXT_DEADLINES]
+    active_venues_set = set(meetings) | {r.venue for r in ordered_races}
 
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3, c4 = st.columns([1, 1, 1, 3])
     c1.metric("当日予定", f"{total_races} R" if total_races else "番組表なし")
     c2.metric("オッズ記録済", f"{recorded_count} R")
     c3.metric("残り予定", f"{len(remaining)} R")
-    c4.metric("次の締切", next_deadline)
+    with c4:
+        st.html(_next_deadline_html(upcoming, active_venues_set))
 
     if total_races:
         st.progress(
@@ -852,7 +895,6 @@ def _render_today(data_dir, status, *, now=None):
             "まだ日次評価キャッシュがありません。`uv run python -m zeebra daily` を実行すると精度・収支が表示されます。"
         )
 
-    active_venues_set = set(meetings) | {r.venue for r in ordered_races}
     all_today_venues = active_venues_set | {r["venue"] for r in today_rows}
 
     weather_by_venue = _load_venue_weather(tuple(sorted(active_venues_set))) if active_venues_set else {}
@@ -876,8 +918,9 @@ def _render_today(data_dir, status, *, now=None):
         def _venue_sort_key(venue):
             v_rows = rows_by_venue.get(venue, [])
             all_finished = bool(v_rows) and all(r["finished"] for r in v_rows)
+            has_upcoming_hot = any(r["picks"] and not r["finished"] for r in v_rows)
             start_dt, _ = venue_bounds[venue]
-            return (all_finished, start_dt or _MAX_DT, venue)
+            return (all_finished, not has_upcoming_hot, start_dt or _MAX_DT, venue)
 
         active_venues = sorted(active_venues_set, key=_venue_sort_key)
 
@@ -922,8 +965,10 @@ def _render_today(data_dir, status, *, now=None):
             with st.container(border=True):
                 left_col, right_col = st.columns([5.2, 1.3], vertical_alignment="center")
                 with left_col:
+                    # scroll-margin-top は Streamlit の固定バーとカード内の余白の分
                     st.markdown(
-                        _venue_card_html(
+                        f'<div id="venue-{venue}" style="scroll-margin-top: 6rem;">'
+                        + _venue_card_html(
                             title=card_title,
                             venue_header=header,
                             progress_text=progress_text,
@@ -932,7 +977,8 @@ def _render_today(data_dir, status, *, now=None):
                             all_finished=v_all_finished,
                             has_upcoming_ev=v_has_upcoming_ev,
                             bar_metrics=bar_metrics,
-                        ),
+                        )
+                        + "</div>",
                         unsafe_allow_html=True,
                     )
                 with right_col:
@@ -946,13 +992,15 @@ def _render_today(data_dir, status, *, now=None):
         pick_meta_df = pd.DataFrame([item[2] for item in pick_entries])
         st.dataframe(_style_today_races(pick_display_df, pick_meta_df), hide_index=True, width="stretch")
     elif preds_today:
-        st.caption("通知ルール（確率10%以上・EV>1.05）を満たすEV候補はまだ出ていません。")
+        st.caption(f"{RULE_LABEL}を満たすEV候補はまだ出ていません。")
 
     st.subheader("本日のレース一覧")
     if all_today_venues:
-        st.caption(f"全{len(all_today_venues)}場を横断した締切時刻順タイムライン（行クリックで1レース詳細）")
+        st.caption(
+            f"全{len(all_today_venues)}場。これからのアツいレースを先頭に、ほかは締切時刻順（行クリックで1レース詳細）"
+        )
     else:
-        st.caption("全場を横断した締切時刻順タイムライン（行クリックで1レース詳細）")
+        st.caption("全場。これからのアツいレースを先頭に、ほかは締切時刻順（行クリックで1レース詳細）")
 
     if not today_rows:
         st.caption("本日の番組表・予測データはまだありません。")
@@ -965,6 +1013,7 @@ def _render_today(data_dir, status, *, now=None):
     filtered_rows = [
         r for r in today_rows if (not only_hot or bool(r["hot_level"])) and (not hide_finished or not r["finished"])
     ]
+    filtered_rows.sort(key=lambda r: r["finished"] or not r["hot_level"])
     if not filtered_rows:
         st.caption("条件に一致するレースはありません。")
         return
@@ -992,6 +1041,16 @@ def _render_today(data_dir, status, *, now=None):
         "レース名": st.column_config.TextColumn("レース名", width="large"),
         "注目EV": st.column_config.TextColumn("注目EV", width="medium"),
     }
+    keys = [(r["venue"], r["no"]) for r in filtered_rows]
+    # 表の選択は行の位置なので、並びが変わったら同じレースの位置に書き換える
+    table_state = st.session_state.get("today_races_table_all")
+    if table_state:
+        selected = list(table_state["selection"]["rows"])
+        followed = _follow_selection(selected, st.session_state.get("today_races_order"), keys)
+        if followed != selected:
+            st.session_state["today_races_table_all"] = {"selection": {"rows": followed, "columns": [], "cells": []}}
+    st.session_state["today_races_order"] = keys
+
     event = st.dataframe(
         styled,
         hide_index=True,
@@ -1392,6 +1451,20 @@ def _summarize_archive(data_dir, today=None):
     }
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def _count_recorded_races(data_dir_str):
+    """(オッズ, 予測) の記録済みレース数を返す。読めないファイルがある側は None。"""
+    data_dir = Path(data_dir_str)
+    counts = []
+    for load, name in ((load_odds, "odds"), (load_predictions, "predictions")):
+        try:
+            counts.append(len(load(data_dir / name)))
+        except (OSError, UnicodeDecodeError):
+            counts.append(None)
+    return tuple(counts)
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
 def _render_ops(data_dir, status, df):
     today = datetime.now(JST).date()
     archive = _summarize_archive(data_dir, today)
@@ -1423,9 +1496,14 @@ def _render_ops(data_dir, status, df):
         missing_delta = f"欠損なし / {today_program_label}"
         missing_delta_color = "off"
 
-    odds_races = int(status.get("odds_races") or 0)
-    odds_pct = odds_races / _EV_TARGET_RACES
-    pred_races = int(status.get("prediction_races") or 0)
+    odds_races, pred_races = _count_recorded_races(str(data_dir))
+    odds_value = "読取不可" if odds_races is None else f"{odds_races:,} R"
+    odds_delta = (
+        "記録ファイルを確認"
+        if odds_races is None
+        else f"EV検証目安 {_EV_TARGET_RACES:,}R の {odds_races / _EV_TARGET_RACES:.1%}"
+    )
+    pred_value = "読取不可" if pred_races is None else f"{pred_races:,} R"
     live_matched = int(df["live_races"].sum()) if not df.empty and "live_races" in df.columns else 0
 
     c1, c2, c3, c4 = st.columns(4)
@@ -1439,13 +1517,13 @@ def _render_ops(data_dir, status, df):
     )
     c3.metric(
         "オッズ記録済R",
-        f"{odds_races:,} R",
-        delta=f"EV検証目安 {_EV_TARGET_RACES:,}R の {odds_pct:.1%}",
+        odds_value,
+        delta=odds_delta,
         delta_color="off",
     )
     c4.metric(
         "ライブ予測記録済R",
-        f"{pred_races:,} R",
+        pred_value,
         delta=f"結果突合済 {live_matched:,} R",
         delta_color="off",
     )
@@ -1503,6 +1581,72 @@ def _render_ops(data_dir, status, df):
         st.dataframe(show, hide_index=True, width="stretch")
 
 
+def _apply_notify_toggle(data_dir):
+    set_notify(data_dir, st.session_state["notify_on"])
+
+
+def _render_notify_toggle(data_dir):
+    # 表示のたびにファイルの状態へ合わせる（CLI や別の画面での切り替えを映す）
+    st.session_state["notify_on"] = not notify_flag(data_dir).exists()
+    st.sidebar.toggle(
+        "Discord 通知",
+        key="notify_on",
+        on_change=_apply_notify_toggle,
+        args=(data_dir,),
+        help="オフのあいだもオッズの記録と予測は続く",
+    )
+
+
+# shortcut: 端末の時計で表示する。端末の時計がずれていれば表示もずれる。ずれが問題になったらサーバーの時刻との差を渡す
+_CLOCK_SVG = (
+    """
+  <svg viewBox="0 0 100 100" width="96" height="96" role="img" aria-label="日本時間の時計"
+       fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+    <circle cx="50" cy="50" r="47"/>
+"""
+    + "".join(f'<line x1="50" y1="6" x2="50" y2="12" transform="rotate({i * 30} 50 50)"/>' for i in range(12))
+    + """
+    <line data-hand="hour" x1="50" y1="50" x2="50" y2="28" stroke-width="5"/>
+    <line data-hand="minute" x1="50" y1="50" x2="50" y2="17" stroke-width="3"/>
+    <line data-hand="second" x1="50" y1="50" x2="50" y2="11" stroke="#e03131" stroke-width="1.5"/>
+  </svg>
+"""
+)
+# st.html の無害化は SVG と、タグを含むように見える script を消すので、「<」を逃がして script から差し込む
+_CLOCK_HTML = """
+<div id="zeebra-clock" style="display: flex; align-items: center; gap: 1rem">
+  <span data-digital style="font-size: 1.75rem; font-variant-numeric: tabular-nums">--:--:-- JST</span>
+</div>
+<script>
+(() => {
+  clearTimeout(window.zeebraClockTimer);
+  const face = document.getElementById("zeebra-clock");
+  face.querySelector("svg")?.remove();
+  face.insertAdjacentHTML("afterbegin", __SVG__);
+  const tick = () => {
+    const clock = document.getElementById("zeebra-clock");
+    if (!clock) return;
+    const jst = new Date(Date.now() + 9 * 3600 * 1000);
+    const h = jst.getUTCHours(), m = jst.getUTCMinutes(), s = jst.getUTCSeconds();
+    const angles = { hour: ((h % 12) + m / 60) * 30, minute: (m + s / 60) * 6, second: s * 6 };
+    for (const [hand, angle] of Object.entries(angles)) {
+      clock.querySelector(`[data-hand="${hand}"]`).setAttribute("transform", `rotate(${angle} 50 50)`);
+    }
+    const digits = [h, m, s].map((v) => String(v).padStart(2, "0")).join(":");
+    clock.querySelector("[data-digital]").textContent = `${digits} JST`;
+    // setInterval だと秒の変わり目から最大1秒遅れて見える
+    window.zeebraClockTimer = setTimeout(tick, 1000 - (Date.now() % 1000));
+  };
+  tick();
+})();
+</script>
+""".replace("__SVG__", json.dumps(_CLOCK_SVG).replace("<", "\\u003c"))
+
+
+def _render_clock():
+    st.html(_CLOCK_HTML, unsafe_allow_javascript=True)
+
+
 def main():
     st.set_page_config(page_title="zeebra ダッシュボード", layout="wide")
     data_dir = _data_dir()
@@ -1512,10 +1656,13 @@ def main():
     picks_rows = load_jsonl(metrics_dir / "picks.jsonl")
     df = _daily_dataframe(daily_rows)
 
+    _render_clock()
     st.title("zeebra モニタ")
+    _render_notify_toggle(data_dir)
     if st.sidebar.button("再読み込み"):
         st.cache_data.clear()
         st.rerun()
+    st.sidebar.link_button("テレボートを開く", TELEBOAT_URL, help="公式の投票サイトのログイン画面を新しいタブで開く")
     st.sidebar.caption(f"データ: `{data_dir}`")
     if status.get("latest_result_day"):
         st.sidebar.caption(f"最新成績日: {format_day(status['latest_result_day'])}")

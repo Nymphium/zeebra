@@ -1,21 +1,22 @@
-"""python -m zeebra fetch 日数 / daily [評価日数] [取得日数] / backtest / ev / odds YYYYMMDD 場 レース / record [YYYYMMDD] [分前]"""
+"""python -m zeebra fetch 日数 / daily [評価日数] [取得日数] / backtest / ev / odds YYYYMMDD 場 レース / record [YYYYMMDD] [分前] / final YYYYMMDD / notify [on|off]"""
 
 import os
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 
 from zeebra import bets
-from zeebra.daily import fetch_recent, update_daily_metrics
+from zeebra.daily import fetch_recent, format_cumulative, load_jsonl, update_daily_metrics
 from zeebra.ev import evaluate, load_odds, summarize
 from zeebra.model import fit, log_loss
-from zeebra.notify import fit_notifier, notifier, send_discord
+from zeebra.notify import fit_notifier, notifier, notify_flag, send_discord, set_notify
 from zeebra.odds import fetch_odds
 from zeebra.predictions import save_prediction
 from zeebra.races import _program, load
-from zeebra.schedule import JST, load_program, parse_schedule, run_schedule
+from zeebra.schedule import JST, load_program, parse_schedule, run_final, run_schedule
 from zeebra.tickets import TICKETS, ticket_probs
 
 DATA = Path("data")
@@ -24,6 +25,8 @@ DATA = Path("data")
 TRAIN_END = "260802"
 CHOOSE = ("260803", "261014")
 FINAL = ("261015", "261226")
+# 通知に使う5分前のほかにオッズを記録する時点（締切の何分前か）
+SNAPSHOT_LEADS = (60, 15, 2)
 
 
 def fetch(days):
@@ -41,7 +44,23 @@ def daily(lookback_days=14, fetch_days=7):
         f"odds={status['odds_races']}R predictions={status['prediction_races']}R",
         flush=True,
     )
+    _report_cumulative()
     return status
+
+
+def _report_cumulative():
+    """記録を始めた日からの累計を出力し、通知がオンなら Discord にも送る。"""
+    metrics = DATA / "metrics"
+    text = format_cumulative(load_jsonl(metrics / "daily.jsonl"), load_jsonl(metrics / "picks.jsonl"))
+    if text is None:
+        return
+    print(text, flush=True)
+    webhook = os.environ.get("DISCORD_WEBHOOK_URL", "")
+    if webhook and not notify_flag(DATA).exists():
+        try:
+            send_discord(webhook, text)
+        except Exception as err:  # noqa: BLE001 - 通知の失敗で daily を失敗させない
+            print(f"summary notify error: {type(err).__name__}: {' '.join(str(err).split())}", flush=True)
 
 
 def plans(model, races):
@@ -167,7 +186,9 @@ def _make_on_odds(day, program_text, webhook, lead_minutes=5):
                 lead_minutes=lead_minutes,
             )
 
-        return notifier(model, _program(program_text), send, on_predict=on_predict)
+        return notifier(
+            model, _program(program_text), send, on_predict=on_predict, enabled=lambda: not notify_flag(DATA).exists()
+        )
     except Exception as err:  # noqa: BLE001 - 予測用モデルの準備に失敗しても、取り直せない当日のオッズは記録する
         print(f"predict/notify disabled: {type(err).__name__}: {' '.join(str(err).split())}", flush=True)
         return None
@@ -177,7 +198,22 @@ def record(day, lead_minutes=5):
     program_text = load_program(day, DATA)
     races = parse_schedule(program_text, day)
     on_odds = _make_on_odds(day, program_text, os.environ.get("DISCORD_WEBHOOK_URL", ""), lead_minutes=lead_minutes)
+    # 1本の順番待ちでは取得が締切に間に合わないので、時点ごとにスレッドを分ける
+    threads = [
+        # daemon: 通知する記録が落ちたらプロセスごと終わらせ、systemd に再起動させる
+        threading.Thread(
+            target=run_schedule, args=(races, DATA / "odds" / f"lead{m}"), kwargs={"lead_minutes": m}, daemon=True
+        )
+        for m in SNAPSHOT_LEADS
+        if m != lead_minutes
+    ]
+    for thread in threads:
+        thread.start()
     run_schedule(races, DATA / "odds", lead_minutes=lead_minutes, on_odds=on_odds)
+    for thread in threads:
+        thread.join()
+    # 締切前の取得を遅らせないように、全部終わってから確定オッズを取る
+    run_final(races, DATA / "odds" / "final")
 
 
 def _run_cli(argv):
@@ -200,6 +236,12 @@ def _run_cli(argv):
             record(day)
         case ["record", day, lead]:
             record(day, int(lead))
+        case ["final", day]:
+            run_final(parse_schedule(load_program(day, DATA), day), DATA / "odds" / "final")
+        case ["notify", *rest] if rest in ([], ["on"], ["off"]):
+            if rest:
+                set_notify(DATA, rest == ["on"])
+            print("notify off" if notify_flag(DATA).exists() else "notify on")
         case _:
             sys.exit(__doc__)
 

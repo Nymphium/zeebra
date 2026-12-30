@@ -131,6 +131,20 @@ def test_空のdataディレクトリでもエラーなく描画する(tmp_path,
     assert len(at.tabs) == 4
 
 
+def test_タイトルより前に日本時間の時計を描画する(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
+    at = AppTest.from_file(APP_PATH).run(timeout=15)
+    assert not at.exception
+    elements = list(at.main.children.values())
+    types = [e.type for e in elements]
+    clock = elements[types.index("html")]
+    assert 'id="zeebra-clock"' in clock.proto.body
+    assert "JST" in clock.proto.body
+    # ブラウザ側の無害化が生の SVG を消す
+    assert "<svg" not in clock.proto.body
+    assert types.index("html") < types.index("title")
+
+
 def test_日次キャッシュと精算明細があればKPIとタブを描画する(tmp_path, monkeypatch):
     metrics_dir = tmp_path / "metrics"
     _write_jsonl(metrics_dir / "daily.jsonl", [_sample_daily_row()])
@@ -248,6 +262,10 @@ def test_当日モニタは当日JSONLだけを読み壊れた過去JSONLを無�
 
     # 通知対象外が除外されたことがキャプションに出る
     assert any("除外" in c.value for c in at.caption)
+
+    # 件数は全日のファイルから数えるので、読めないファイルがあれば古い値を出さずに読取不可にする
+    assert metrics_by_label["オッズ記録済R"].value == "読取不可"
+    assert metrics_by_label["ライブ予測記録済R"].value == "読取不可"
 
 
 def test_壊れた番組表lzhでもクラッシュせず警告を出して全タブを描画する(tmp_path, monkeypatch):
@@ -443,7 +461,10 @@ def test_本日の開催場とこれからのレースと天候とレース名�
     metrics_by_label = {m.label: m for m in at.metric}
     assert metrics_by_label["当日予定"].value == "3 R"
     assert metrics_by_label["残り予定"].value == "2 R"
-    assert metrics_by_label["次の締切"].value == f"{d2.strftime('%H:%M')} (23 唐津 2R 予選特賞)"
+    assert "次の締切" not in metrics_by_label
+    next_html = next(e.proto.body for e in at.get("html") if "次の締切" in e.proto.body)
+    assert d1.strftime("%H:%M") in next_html
+    assert 'href="#venue-23">23 唐津 1R 朝1戦</a>' in next_html
 
     markdowns = [m.value for m in at.markdown]
     captions = [c.value for c in at.caption]
@@ -458,6 +479,7 @@ def test_本日の開催場とこれからのレースと天候とレース名�
     assert len(omura_cards) == 1
 
     karatsu_card = karatsu_cards[0]
+    assert 'id="venue-23"' in karatsu_card
     assert 'title="第67回佐賀県選手権 唐津ぴ~ぷる杯"' in karatsu_card
     assert "font-weight: 700" in karatsu_card
     assert "white-space: nowrap; overflow: hidden; text-overflow: ellipsis" in karatsu_card
@@ -496,6 +518,83 @@ def test_本日の開催場とこれからのレースと天候とレース名�
 
     pick_tables = [d.value for d in at.dataframe if "EV" in d.value.columns]
     assert pick_tables and pick_tables[0]["レース名"].iloc[0] == "朝1戦"
+
+
+def test_次の締切のHTMLは判定状況とカードへのリンクを出し番組表の文字をエスケープする():
+    from zeebra.dashboard import _next_deadline_html
+
+    base = {"race_title": "予選特賞", "recorded": False, "picks": [], "ev_label": "-"}
+    rows = [
+        base | {"venue": 23, "no": 8, "deadline_str": "13:41"},
+        base
+        | {
+            "venue": 24,
+            "no": 2,
+            "deadline_str": "13:45",
+            "recorded": True,
+            "picks": [{}],
+            "ev_label": "🔥🔥 1.52 (1点)",
+        },
+        base | {"venue": 22, "no": 3, "deadline_str": "13:50", "recorded": True, "race_title": "<b>x</b>"},
+    ]
+
+    shown = _next_deadline_html(rows, {23, 22})
+
+    expected = [
+        "13:41",
+        'href="#venue-23">23 唐津 8R 予選特賞</a>',
+        "判定前",
+        "13:45",
+        "24 大村 2R 予選特賞",
+        "🔥🔥 1.52 (1点)",
+        "13:50",
+        'href="#venue-22">22 福岡 3R &lt;b&gt;x&lt;/b&gt;</a>',
+        "見送り",
+    ]
+    positions = [shown.index(text) for text in expected]
+    assert positions == sorted(positions)
+    assert 'href="#venue-24"' not in shown
+    assert shown.count("display: grid") == 1
+    assert shown.count("text-align: right") == 3
+    assert "<b>" not in shown
+    assert "なし" in _next_deadline_html([], {23})
+
+
+def test_次の締切は終了していないレースを締切順に3件出し残りがなければなし(tmp_path, monkeypatch):
+    now = datetime.now(JST)
+    today = now.strftime("%Y%m%d")
+    (tmp_path / f"b{today[2:]}.lzh").write_bytes(b"placeholder")
+    pred = {
+        "captured_at": now.isoformat(timespec="seconds"),
+        "day": today,
+        "venue": 23,
+        "no": 1,
+        "scheduled_deadline": (now + timedelta(minutes=3)).isoformat(timespec="seconds"),
+        "picks": [{"kind": "単勝", "ticket": "1", "yen": 100, "prob": 0.58, "odds": 2.1, "ev": 1.22}],
+    }
+    _write_jsonl(tmp_path / "predictions" / f"{today}.jsonl", [pred])
+    races = [
+        RaceDetail(day=today, venue=23, no=no, title=f"{no}戦目", deadline=now + timedelta(minutes=minutes))
+        for no, minutes in ((1, 3), (2, 30), (3, 40), (4, 50))
+    ]
+    monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr("zeebra.races._extract", lambda _path: "dummy-program")
+    monkeypatch.setattr("zeebra.venue_info.parse_meetings", lambda _text, _day: ({}, races))
+
+    def next_html():
+        at = AppTest.from_file(APP_PATH).run(timeout=15)
+        assert not at.exception
+        return next(e.proto.body for e in at.get("html") if "次の締切" in e.proto.body)
+
+    shown = next_html()
+    assert all(f"23 唐津 {no}R {no}戦目" in shown for no in (1, 2, 3))
+    assert "4戦目" not in shown
+    assert "🔥🔥 1.22 (1点)" in shown
+
+    (tmp_path / f"b{today[2:]}.lzh").unlink()
+    (tmp_path / "predictions" / f"{today}.jsonl").unlink()
+    st.cache_data.clear()
+    assert "なし" in next_html()
 
 
 def test_実形式の番組表テキストから開催情報とレース名を読み込み天候無効時はHTTPを呼ばない(tmp_path, monkeypatch):
@@ -1050,7 +1149,10 @@ def test_開催場カードのボタン押下でモーダルにどこに何枚�
     assert at.button(key="venue_card_24").label == "かけ方を見る"
     assert at.button(key="venue_card_22").label == "かけ方を見る"
     assert "selected_venue" not in at.session_state
-    assert any("全3場を横断した締切時刻順タイムライン（行クリックで1レース詳細）" in c.value for c in at.caption)
+    assert any(
+        "全3場。これからのアツいレースを先頭に、ほかは締切時刻順（行クリックで1レース詳細）" in c.value
+        for c in at.caption
+    )
     timeline_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
     assert timeline_el.value["レース名"].to_list() == [
         "唐津2R特賞",
@@ -1152,7 +1254,7 @@ def test_開催場カードのボタン押下でモーダルにどこに何枚�
     assert dlg.proto.dialog.title == "24 大村 — 大村ナイター"
     assert any("天候: 取得不可" in c.value for c in dlg.caption)
     assert any(
-        "現在の記録済みレースでは、通知ルール（確率10%以上・EV>1.05）を満たす買い目はありません（見送り推奨）。"
+        "現在の記録済みレースでは、通知ルール（2連単・2連複、確率30%以上・EV>1.5）を満たす買い目はありません（見送り推奨）。"
         in i.value
         for i in dlg.info
     )
@@ -1410,12 +1512,25 @@ def test_運用ログタブは判断に使える4KPIとファイル数キャプ�
                 "total_result_days": 30,
                 "latest_result_day": (today - timedelta(days=1)).strftime("%y%m%d"),
                 "evaluated_days": 1,
-                "odds_races": 300,
-                "prediction_races": 25,
+                # 朝の集計時点の値。指標は記録ファイルから数えるので使われない
+                "odds_races": 0,
+                "prediction_races": 0,
             }
         ),
         encoding="utf-8",
     )
+
+    day = today.strftime("%Y%m%d")
+    row = {
+        "captured_at": f"{today.isoformat()}T10:25:00+09:00",
+        "day": day,
+        "venue": 24,
+        "odds": {"単勝": {"1": 2.2}},
+        "scheduled_deadline": f"{today.isoformat()}T10:30:00+09:00",
+    }
+    # 1R の行は2つあるが1件と数える
+    _write_jsonl(tmp_path / "odds" / f"{day}.jsonl", [row | {"no": no} for no in (1, 1, 2, 3)])
+    _write_jsonl(tmp_path / "predictions" / f"{day}.jsonl", [row | {"no": no} for no in (1, 1, 2)])
 
     monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
     monkeypatch.setattr("zeebra.races._extract", lambda _path: "")
@@ -1442,11 +1557,11 @@ def test_運用ログタブは判断に使える4KPIとファイル数キャプ�
     assert ops_metrics["成績 / 番組表の欠損"].color == gray
     assert not ops_tab.warning
 
-    assert ops_metrics["オッズ記録済R"].value == "300 R"
-    assert ops_metrics["オッズ記録済R"].delta == "EV検証目安 1,500R の 20.0%"
+    assert ops_metrics["オッズ記録済R"].value == "3 R"
+    assert ops_metrics["オッズ記録済R"].delta == "EV検証目安 1,500R の 0.2%"
     assert ops_metrics["オッズ記録済R"].color == gray
 
-    assert ops_metrics["ライブ予測記録済R"].value == "25 R"
+    assert ops_metrics["ライブ予測記録済R"].value == "2 R"
     assert ops_metrics["ライブ予測記録済R"].delta == "結果突合済 10 R"
     assert ops_metrics["ライブ予測記録済R"].color == gray
 
@@ -1618,7 +1733,9 @@ def test_開催場タイムラインHTMLはバー色分けと現在時刻赤ラ�
     assert 'data-role="timeline-now"' in finished_html
 
 
-def test_本日の開催場は開始時刻順の縦積みタイムラインと現在時刻赤ラインとモーダル起動を描画する(tmp_path, monkeypatch):
+def test_本日の開催場はアツい場を先頭にほかは開始時刻順の縦積みタイムラインと現在時刻赤ラインとモーダル起動を描画する(
+    tmp_path, monkeypatch
+):
     now = datetime(2026, 12, 30, 14, 30, tzinfo=JST)
     today = "20261230"
 
@@ -1642,8 +1759,8 @@ def test_本日の開催場は開始時刻順の縦積みタイムラインと�
 
     # 並び順の検証ポイント:
     # - 23 唐津: モーニング 08:30〜14:00 (14:30 時点で全終了 -> 一番下、opacity: 0.55)
-    # - 18 徳山: モーニング 08:45〜14:50 (次Rは 14:50 でデイの 14:40 より遅いが、開始 08:45 なので 1番目)
-    # - 06 浜名湖: デイ 10:30〜16:30 (12 住之江と同刻開始だが場コード 06 < 12 なので 2番目・EVあり)
+    # - 06 浜名湖: デイ 10:30〜16:30 (これからのアツいレースがあるので 1番目)
+    # - 18 徳山: モーニング 08:45〜14:50 (開始が早いので、アツくない場の中では先頭の 2番目)
     # - 12 住之江: デイ 10:30〜16:20 (3番目、XSS文字入りタイトル)
     # - 24 大村: ナイター 15:15〜20:40 (4番目)
     meetings = {
@@ -1691,12 +1808,12 @@ def test_本日の開催場は開始時刻順の縦積みタイムラインと�
     for tick in ("08:00", "11:00", "14:00", "17:00", "20:00", "22:00"):
         assert tick in scale_blocks[0]
 
-    # 縦積みタイムラインの並び順: 18 徳山 -> 06 浜名湖 -> 12 住之江 -> 24 大村 -> 23 唐津(全終了)
+    # 縦積みタイムラインの並び順: 06 浜名湖 -> 18 徳山 -> 12 住之江 -> 24 大村 -> 23 唐津(全終了)
     venue_blocks = [m.value for m in at.markdown if 'data-role="timeline-track"' in m.value]
     assert len(venue_blocks) == 5
     expected_headers = [
-        "18 徳山（山口県） / 第1日",
         "06 浜名湖（静岡県） / 第4日",
+        "18 徳山（山口県） / 第1日",
         "12 住之江（大阪府） / 第2日",
         "24 大村（長崎県） / 第3日",
         "23 唐津（佐賀県） / 最終日",
@@ -1710,8 +1827,8 @@ def test_本日の開催場は開始時刻順の縦積みタイムラインと�
     # XSS エスケープと色分けと全終了ミュートの確認
     assert "<img " not in venue_blocks[2]
     assert "&lt;img src=x onerror=alert(1)&gt; 住之江デイレース" in venue_blocks[2]
-    assert "background: #f97316;" in venue_blocks[1]
-    assert "background: #3b82f6;" in venue_blocks[0]
+    assert "background: #f97316;" in venue_blocks[0]
+    assert "background: #3b82f6;" in venue_blocks[1]
     assert "background: #9ca3af;" in venue_blocks[4]
     assert "opacity: 0.55;" in venue_blocks[4]
     assert "（終了）" in venue_blocks[4]
@@ -1725,3 +1842,148 @@ def test_本日の開催場は開始時刻順の縦積みタイムラインと�
     dialogs = [child for child in at._tree[2].children.values() if getattr(child, "type", None) == "dialog"]
     assert len(dialogs) == 1
     assert dialogs[0].proto.dialog.title == "06 浜名湖 — 浜名湖デイカップ"
+
+
+def _render_hot_order_app(tmp_path, monkeypatch, races, hot_keys):
+    """races: (場, R, 締切の時, レース名)。現在時刻は 12:00 で、1行目を選んだ状態で当日モニタを描画する。"""
+    today = "20261230"
+    (tmp_path / f"b{today[2:]}.lzh").write_bytes(b"placeholder")
+    pick = {"kind": "単勝", "ticket": "1", "yen": 100, "prob": 0.55, "odds": 2.2, "ev": 1.21}
+    _write_jsonl(
+        tmp_path / "predictions" / f"{today}.jsonl",
+        [
+            # captured_at のない行は通知対象外として読み飛ばされる
+            {"day": today, "venue": v, "no": n, "captured_at": "2026-12-30T08:00:00+09:00", "picks": [pick]}
+            for v, n in hot_keys
+        ],
+    )
+    details = [
+        RaceDetail(day=today, venue=v, no=n, title=title, deadline=datetime(2026, 12, 30, hour, tzinfo=JST))
+        for v, n, hour, title in races
+    ]
+    monkeypatch.setattr("zeebra.dashboard._extract", lambda _path: "dummy-program")
+    monkeypatch.setattr("zeebra.dashboard.parse_meetings", lambda _text, _day: ({}, details))
+
+    def _app(data_dir_str):
+        from datetime import datetime
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        import streamlit as st
+
+        from zeebra.dashboard import _render_today
+
+        original = st.dataframe
+
+        def select_first_row(data, **kwargs):
+            original(data, **kwargs)
+            return SimpleNamespace(selection=SimpleNamespace(rows=[0]))
+
+        with patch.object(st, "dataframe", select_first_row):
+            _render_today(Path(data_dir_str), {}, now=datetime.fromisoformat("2026-12-30T12:00:00+09:00"))
+
+    at = AppTest.from_function(_app, args=(str(tmp_path),)).run(timeout=15)
+    assert not at.exception
+    return at
+
+
+def test_レース一覧はこれからのアツいレースを先頭にして選んだ行の詳細を出す(tmp_path, monkeypatch):
+    races = [(23, 1, 13, "通常戦"), (23, 2, 14, "アツい戦"), (23, 3, 11, "終了アツ戦")]
+    at = _render_hot_order_app(tmp_path, monkeypatch, races, [(23, 2), (23, 3)])
+
+    table = next(d for d in at.dataframe if "注目EV" in d.value.columns)
+    assert table.value["レース名"].to_list() == ["アツい戦", "通常戦", "終了アツ戦"]
+    assert any(m.value == "#### 14:00 23 唐津 2R アツい戦" for m in at.markdown)
+
+
+def test_選んだ行は並びが変わっても同じレースに付いていく():
+    from zeebra.dashboard import _follow_selection
+
+    before = [(23, 1), (23, 2), (24, 1)]
+    after = [(24, 1), (23, 1), (23, 2)]
+
+    assert _follow_selection([1], before, before) == [1]
+    assert _follow_selection([1], before, after) == [2]
+    assert _follow_selection([1], before, [(23, 1)]) == []
+    assert _follow_selection([], before, after) == []
+    assert _follow_selection([1], None, after) == [1]
+
+
+def test_並びが変わる描画でも詳細は選んだレースのまま(tmp_path, monkeypatch):
+    today = "20261230"
+    (tmp_path / f"b{today[2:]}.lzh").write_bytes(b"placeholder")
+    pick = {"kind": "単勝", "ticket": "1", "yen": 100, "prob": 0.55, "odds": 2.2, "ev": 1.21}
+    pred = {"day": today, "venue": 23, "no": 2, "captured_at": "2026-12-30T08:00:00+09:00", "picks": [pick]}
+    _write_jsonl(tmp_path / "predictions" / f"{today}.jsonl", [pred])
+    races = [
+        RaceDetail(day=today, venue=23, no=no, title=title, deadline=datetime(2026, 12, 30, hour, tzinfo=JST))
+        for no, hour, title in ((1, 13, "通常戦"), (2, 14, "アツい戦"))
+    ]
+    monkeypatch.setattr("zeebra.dashboard._extract", lambda _path: "dummy-program")
+    monkeypatch.setattr("zeebra.dashboard.parse_meetings", lambda _text, _day: ({}, races))
+
+    def _app(data_dir_str):
+        from datetime import datetime
+        from pathlib import Path
+
+        import streamlit as st
+
+        from zeebra.dashboard import _render_today
+
+        # 前回は締切順で先頭の「通常戦」を選んでいた。今回は「アツい戦」が先頭に来る
+        st.session_state["today_races_order"] = [(23, 1), (23, 2)]
+        st.session_state["today_races_table_all"] = {"selection": {"rows": [0], "columns": [], "cells": []}}
+        _render_today(Path(data_dir_str), {}, now=datetime.fromisoformat("2026-12-30T12:00:00+09:00"))
+
+    at = AppTest.from_function(_app, args=(str(tmp_path),)).run(timeout=15)
+
+    assert not at.exception
+    assert any(m.value == "#### 13:00 23 唐津 1R 通常戦" for m in at.markdown)
+
+
+def test_開催場はこれからのアツいレースがある場を先頭にし全終了の場は下のまま(tmp_path, monkeypatch):
+    races = [(22, 1, 10, "A早い"), (22, 2, 15, "A後"), (23, 1, 13, "B遅い"), (24, 1, 9, "C終了")]
+    at = _render_hot_order_app(tmp_path, monkeypatch, races, [(23, 1), (24, 1)])
+
+    cards = [m.value for m in at.markdown if 'id="venue-' in m.value]
+    assert [card.split('id="venue-')[1].split('"')[0] for card in cards] == ["23", "22", "24"]
+
+
+def test_サイドバーにテレボートを開くリンクを出す(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
+    at = AppTest.from_file(APP_PATH).run(timeout=15)
+    assert not at.exception
+    links = [(e.proto.label, e.proto.url) for e in at.sidebar.get("link_button")]
+    assert links == [("テレボートを開く", "https://ib.mbrace.or.jp/")]
+
+
+def test_通知スイッチの操作でnotify_offが作られ_消える(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
+    at = AppTest.from_file(APP_PATH).run(timeout=15)
+    assert not at.exception
+    assert at.toggle(key="notify_on").value is True
+    at.toggle(key="notify_on").set_value(False).run(timeout=15)
+    assert not at.exception
+    assert (tmp_path / "notify_off").exists()
+    assert at.toggle(key="notify_on").value is False
+    at.toggle(key="notify_on").set_value(True).run(timeout=15)
+    assert not at.exception
+    assert not (tmp_path / "notify_off").exists()
+    assert at.toggle(key="notify_on").value is True
+
+
+def test_通知スイッチはファイルの状態を表示し_描画だけでは書き換えない(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
+    flag = tmp_path / "notify_off"
+    flag.touch()
+    at = AppTest.from_file(APP_PATH).run(timeout=15)
+    assert at.toggle(key="notify_on").value is False
+    flag.unlink()
+    at.run(timeout=15)
+    assert at.toggle(key="notify_on").value is True
+    assert not flag.exists()
+    flag.touch()
+    at.run(timeout=15)
+    assert at.toggle(key="notify_on").value is False
+    assert flag.exists()
