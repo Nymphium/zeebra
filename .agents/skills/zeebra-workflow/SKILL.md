@@ -17,15 +17,19 @@ disable-model-invocation: true
    - `data/bYYMMDD.lzh` が無ければ公式配布元から1件取得し、各レースの締切5分前に `oddstf` と `odds2tf`（間2秒待機）を取得して `data/odds/YYYYMMDD.jsonl` に追記する。
    - 別の日や締切何分前かを指定する場合: `uv run python -m zeebra record 20261229 3`
    - 1レースだけ動作確認する場合: `uv run python -m zeebra odds 20261229 24 1`
-   - 既記録・締切済みは自動でスキップするため、途中で止まっても同じコマンドで再開できる。
+   - 取得した2ページの生HTMLは、読み取る前に `data/odds/raw/YYYYMMDD/<場2桁>_<レース2桁>_<取得開始のHHMMSS>_<oddstf|odds2tf>.html.gz` へ保存する。
+   - オッズを読めないとき（発売前のページにはオッズ欄がない）と、単勝・2連単・2連複のどれかでオッズの逆数の合計が 1.00〜1.47 の外になるときは、JSONL に行を書かず `error` を出力する。そのレースは生ページだけが残る。
+   - 公式ページの締切予定（`page_deadline`）が番組表の締切予定（`scheduled_deadline`）より遅く、取得（`captured_at`）がページの締切の5分前より2分以上早かったレースは、その行を残したまま、ページの締切の5分前に取り直す。同じレースの行が複数あるときは、後の行が締切直前の記録。
+   - 既記録・締切済みは自動でスキップするため、途中で止まっても同じコマンドで再開できる。早すぎる行しかないレースは再開後に取り直す。
    - 完了条件: 対象日の `data/odds/YYYYMMDD.jsonl` に行が追記されている。
 
-2. **公式の結果ファイルを同期する（翌日以降、数日おきでも可）**
+2. **公式の結果ファイルを同期し、日次の ML 精度・EV 評価キャッシュを更新する（翌日以降、毎朝自動実行可）**
    ```sh
-   uv run python -m zeebra fetch 7
+   uv run python -m zeebra daily 14 7
    ```
-   - 手元にない日（`b*.lzh` / `k*.lzh`）だけ取得する。
-   - 完了条件: オッズを記録した日の `data/kYYMMDD.lzh` と `data/bYYMMDD.lzh` が揃っている。
+   - 手元にない日（`b*.lzh` / `k*.lzh`）だけ取得し、404（未公開）や一時エラーはスキップする。
+   - 評価キャッシュを `data/metrics/`（`daily.jsonl`, `picks.jsonl`, `status.json`）に保存し、ダッシュボード（`uv run python -m streamlit run zeebra/dashboard.py`）で閲覧できる。
+   - 完了条件: オッズを記録した日の `data/kYYMMDD.lzh` と `data/bYYMMDD.lzh` が揃い、`data/metrics/status.json` が更新されている。
 
 3. **件数を確認する**
    - 期待値バックテスト（`p * odds > 閾値`）は、目安として **1〜2週間（1,500〜3,000レース以上）** 溜まってから実施する。
@@ -33,6 +37,7 @@ disable-model-invocation: true
 
 ## 前提・注意点
 
-- `data/` 以下（`b*.lzh`, `k*.lzh`, `odds/*.jsonl`）は git 管理外。公式データの再配布を避ける。
-- `record` は1レースあたり `boatrace.jp` へ2リクエスト（2秒間隔）送る。1日150レース前後で約300リクエストが8:32〜22:54に分散する。
+- `data/` 以下（`b*.lzh`, `k*.lzh`, `odds/*.jsonl`, `odds/raw/`）は git 管理外。公式データの再配布を避ける。
+- `record` は1レースあたり `boatrace.jp` へ2リクエスト（2秒間隔）送る。1日150レース前後で約300リクエストが8:32〜22:54に分散する。取り直すレースはさらに2リクエスト送る。
+- 生ページは gzip 後で1ページ約8KB、1レース（2ページ）で約16KB。1日150〜220レースで約2.5〜3.5MB、1年で約1.1GB 増える。消すと、JSONL に行のないレースのオッズは復元できない。
 - モデルや特徴量を選ぶときは学習・選定期間（`train` / `choose`）だけで判断し、最終評価期間（`final`）は最後に一度だけ見る。

@@ -1,0 +1,13 @@
+[Unit]
+Description=zeebra Streamlit LAN dashboard
+
+[Service]
+Type=simple
+WorkingDirectory=%h/works/github/zeebra
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/uv run python -m streamlit run zeebra/dashboard.py
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

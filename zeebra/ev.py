@@ -1,25 +1,20 @@
-"""締切前オッズと予測確率・公式結果を使って、期待値ベースの回収率を検証する。"""
+"""記録した締切前オッズと公式結果で、通知ルールの買い目の回収率を検証する。"""
 
 import json
 from pathlib import Path
 
 import numpy as np
 
-from zeebra import bets
-from zeebra.tickets import TICKETS
-
-
-def _ticket_key(ticket):
-    return "-".join(map(str, ticket))
-
-
-def _odds_value(raw):
-    # 複勝は [下限, 上限] なので保守的に下限を使う
-    return float(raw[0]) if isinstance(raw, list) else float(raw)
+from zeebra.notify import fit_notifier, race_picks
+from zeebra.schedule import notifiable
 
 
 def load_odds(directory):
-    """directory 配下の *.jsonl から (day(YYMMDD), venue, no) → odds 辞書を読む。同一レースは後勝ち。"""
+    """directory 配下の *.jsonl から (day(YYMMDD), venue, no) → odds 辞書を読む。
+
+    record が通知の対象にしなかった行（notifiable でない行）は読まない。同一レースは後勝ち。
+    shortcut: record を既定の5分前以外で動かした日は、早すぎる行の線引きが record とずれる。行に何分前かを残せば直せる。
+    """
     out = {}
     directory = Path(directory)
     if not directory.exists():
@@ -31,6 +26,8 @@ def load_odds(directory):
                     continue
                 try:
                     row = json.loads(line)
+                    if not notifiable(row):
+                        continue
                     day = row["day"][2:] if len(row["day"]) == 8 else row["day"]
                     out[(day, int(row["venue"]), int(row["no"]))] = row["odds"]
                 except (json.JSONDecodeError, KeyError, TypeError, ValueError):
@@ -38,31 +35,50 @@ def load_odds(directory):
     return out
 
 
-def evaluate_ev(races, probs, kind, odds_map, threshold):
-    """予測確率 * 締切前オッズ > threshold の組を1口ずつ買った場合の成績を返す。"""
-    tickets = TICKETS[kind]
-    stakes = np.zeros((len(races), len(tickets)), dtype=int)
-    for i, race in enumerate(races):
-        by_kind = odds_map.get((race.day, race.venue, race.no), {}).get(kind, {})
-        if not by_kind:
-            continue
-        for j, ticket in enumerate(tickets):
-            raw = by_kind.get(_ticket_key(ticket))
-            if raw is None:
-                continue
-            if probs[i, j] * _odds_value(raw) > threshold:
-                stakes[i, j] = 1
-    cost, back = bets.settle(races, kind, stakes)
-    total_cost = int(cost.sum())
-    total_back = int(back.sum())
-    total_bets = int(stakes.sum())
-    roi = total_back / total_cost if total_cost else 0.0
-    margin = 1.96 * float(np.sqrt(((back - roi * cost) ** 2).sum())) / total_cost if total_cost else 0.0
+def settle_picks(race, picks):
+    """1レース分の買い目を精算し、(購入点数, 的中点数, 購入額, 払戻額) を返す。
+
+    返還艇を含む買い目は購入額が戻るだけで、的中には数えない。
+    shortcut: 特払い(的中者なし)は払戻0とみなす。bets.settle と同じ扱い。
+    """
+    hits = cost = back = 0
+    for pick in picks:
+        ticket = tuple(map(int, pick["ticket"].split("-")))
+        cost += pick["yen"]
+        if race.void.intersection(ticket):
+            back += pick["yen"]
+        elif payout := race.payouts.get(pick["kind"], {}).get(ticket, 0):
+            hits += 1
+            back += payout * pick["yen"] // 100
+    return len(picks), hits, cost, back
+
+
+def summarize(rows):
+    """レースごとの (購入点数, 的中点数, 購入額, 払戻額) を合計し、回収率とその95%幅を足す。"""
+    bets, hits, cost, back = np.array(rows).reshape(-1, 4).T
+    total = int(cost.sum())
+    roi = float(back.sum() / total) if total else 0.0
+    margin = 1.96 * float(np.sqrt(((back - roi * cost) ** 2).sum())) / total if total else 0.0
     return {
-        "bets": total_bets,
-        "hits": int((back > 0).sum()),
-        "cost": total_cost,
-        "back": total_back,
+        "bets": int(bets.sum()),
+        "hits": int(hits.sum()),
+        "cost": total,
+        "back": int(back.sum()),
         "roi": roi,
         "margin": margin,
     }
+
+
+def evaluate(races, odds_map, fit_model=fit_notifier):
+    """オッズの記録がある日ごとに、その日より前のレースだけで学習し、通知ルールの買い目を精算する。
+
+    日 → レースごとの (購入点数, 的中点数, 購入額, 払戻額) を返す。成績のないレースと、学習できるレースがない日は入らない。
+    """
+    by_day = {}
+    for day in sorted({day for day, _, _ in odds_map}):
+        train = [r for r in races if r.day < day]
+        target = [r for r in races if r.day == day and (r.day, r.venue, r.no) in odds_map]
+        if train and target:
+            model = fit_model(train)
+            by_day[day] = [settle_picks(r, race_picks(model, r, odds_map[r.day, r.venue, r.no])) for r in target]
+    return by_day

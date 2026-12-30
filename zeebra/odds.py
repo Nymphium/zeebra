@@ -1,5 +1,6 @@
 """BOATRACE公式サイトのオッズページ(単勝・複勝・2連単・2連複)を読み取り、JSONLで記録する。"""
 
+import gzip
 import json
 import re
 import time
@@ -14,6 +15,8 @@ _ODDS_POINT = re.compile(r'<td[^>]*class="[^"]*oddsPoint[^"]*"[^>]*>(.*?)</td>',
 _TAG = re.compile(r"<[^>]+>")
 _DEADLINE_ROW = re.compile(r"<tr[^>]*>.*?締切予定時刻.*?</tr>", re.DOTALL)
 _TIME_CELL = re.compile(r"<td[^>]*>\s*(\d{1,2}:\d{2})\s*</td>")
+# 払戻率75%で逆数の合計は 1/0.75。票が1点に集まると元返し(1.0倍)で 1.0 まで下がり、0.1倍単位の切り捨てで1.1倍まで膨らむ。欠場艇は合計を変えない
+_INVERSE_SUM_RANGE = (1.0, 1.1 / 0.75)
 
 
 def _text(fragment):
@@ -77,8 +80,17 @@ def parse_page_deadline(html, no):
     return times[no - 1] if 1 <= no <= len(times) else None
 
 
+def check_odds(odds):
+    """単勝・2連単・2連複それぞれで、オッズの逆数の合計が払戻率から決まる範囲になければ ValueError にする。"""
+    low, high = _INVERSE_SUM_RANGE
+    for kind in ("単勝", "2連単", "2連複"):  # 複勝は幅で表示され、合計が一定にならない
+        total = sum(1 / value for value in odds[kind].values())
+        if not low <= total <= high:
+            raise ValueError(f"{kind}のオッズの逆数の合計 {total:.2f} が {low:.2f}〜{high:.2f} の外です")
+
+
 def save_snapshot(directory, day, venue, no, odds, captured_at=None, scheduled_deadline=None, page_deadline=None):
-    """1レース分のオッズを日付ごとの JSONL ファイルに追記する。"""
+    """1レース分のオッズを日付ごとの JSONL ファイルに追記し、追記した行を返す。"""
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     record = {
@@ -87,41 +99,46 @@ def save_snapshot(directory, day, venue, no, odds, captured_at=None, scheduled_d
         "venue": int(venue),
         "no": int(no),
         "odds": odds,
+        "scheduled_deadline": scheduled_deadline,
+        "page_deadline": page_deadline,
     }
-    if scheduled_deadline is not None:
-        record["scheduled_deadline"] = scheduled_deadline
-    if page_deadline is not None:
-        record["page_deadline"] = page_deadline
-    path = directory / f"{day}.jsonl"
-    with path.open("a", encoding="utf-8") as f:
+    with (directory / f"{day}.jsonl").open("a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
-    return path
+    return record
 
 
 def _get(url):
     request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(request, timeout=30) as response:
-        return response.read().decode("utf-8", "replace")
+        return response.read()
 
 
-def fetch_odds(day, venue, no, out_dir=Path("data/odds"), sleep=2.0, scheduled_deadline=None, on_odds=None):
-    """1レース分の単勝・複勝・2連単・2連複オッズを取得し JSONL に追記する。"""
+def fetch_odds(day, venue, no, out_dir=Path("data/odds"), sleep=2.0, scheduled_deadline=None):
+    """1レース分の単勝・複勝・2連単・2連複オッズを取得して JSONL に追記し、追記した行を返す。
+
+    取得した2ページは、読み取る前に <out_dir>/raw/<day>/ へ gzip で保存する。
+    オッズを読めないときと検算に通らないときは、行を書かずに ValueError にする。
+    """
     base = "https://www.boatrace.jp/owpc/pc/race"
     query = f"rno={int(no)}&jcd={int(venue):02d}&hd={day}"
-    tf_html = _get(f"{base}/oddstf?{query}")
-    odds = parse_oddstf(tf_html)
-    page_deadline = parse_page_deadline(tf_html, int(no))
-    time.sleep(sleep)
-    odds.update(parse_odds2tf(_get(f"{base}/odds2tf?{query}")))
-    path = save_snapshot(
-        out_dir,
-        day,
-        venue,
-        no,
-        odds,
-        scheduled_deadline=scheduled_deadline,
-        page_deadline=page_deadline,
+    raw_dir = Path(out_dir) / "raw" / day
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    stamp = f"{int(venue):02d}_{int(no):02d}_{datetime.now():%H%M%S}"
+    html = {}
+    for name in ("oddstf", "odds2tf"):
+        if html:
+            time.sleep(sleep)
+        body = _get(f"{base}/{name}?{query}")
+        (raw_dir / f"{stamp}_{name}.html.gz").write_bytes(gzip.compress(body))
+        html[name] = body.decode("utf-8", "replace")
+    page_deadline = parse_page_deadline(html["oddstf"], int(no))
+    try:
+        odds = {**parse_oddstf(html["oddstf"]), **parse_odds2tf(html["odds2tf"])}
+        check_odds(odds)
+    except ValueError as error:
+        # 発売前のページでも締切予定は読めるので、取り直す時刻を決められるように添える
+        error.page_deadline = page_deadline
+        raise
+    return save_snapshot(
+        out_dir, day, venue, no, odds, scheduled_deadline=scheduled_deadline, page_deadline=page_deadline
     )
-    if on_odds is not None:
-        on_odds(day, int(venue), int(no), odds, scheduled_deadline, page_deadline)
-    return path

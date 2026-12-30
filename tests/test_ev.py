@@ -1,10 +1,13 @@
-"""締切前オッズと予測確率・結果を使った期待値バックテストを検証する。"""
+"""記録した締切前オッズで、通知ルールの買い目を精算する検証を確かめる。"""
 
 import json
+from dataclasses import replace
 
-import numpy as np
+import pytest
+from test_model import simulate
+from test_notify import FixedModel
 
-from zeebra.ev import evaluate_ev, load_odds
+from zeebra.ev import evaluate, load_odds, settle_picks, summarize
 from zeebra.races import Race
 
 
@@ -13,62 +16,101 @@ def _race(day="261229", venue=24, no=1, order=(1, 2, 3), payouts=None, void=froz
     return Race(day, venue, no, racers, (6.8,) * 6, 2, 2, order, void, payouts or {})
 
 
-def test_日付ごとのJSONLから締切前オッズを読み込む(tmp_path):
-    row = {
-        "captured_at": "2026-12-29T15:12:00+09:00",
+def _row(no, captured, odds, page_deadline="15:17"):
+    """24場の1行。番組表の締切は 15:17。"""
+    return {
+        "captured_at": f"2026-12-29T{captured}:00+09:00",
         "day": "20261229",
         "venue": 24,
-        "no": 1,
-        "odds": {"単勝": {"1": 2.5}, "2連単": {"1-2": 5.0}},
+        "no": no,
+        "odds": odds,
+        "scheduled_deadline": "2026-12-29T15:17:00+09:00",
+        "page_deadline": page_deadline,
     }
-    (tmp_path / "20261229.jsonl").write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
-    loaded = load_odds(tmp_path)
-    assert loaded[("261229", 24, 1)]["単勝"] == {"1": 2.5}
 
 
-def test_同じレースに複数記録がある場合は最新のオッズを使う(tmp_path):
+def _write(directory, rows):
+    text = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows)
+    (directory / "20261229.jsonl").write_text(text, encoding="utf-8")
+
+
+def test_日付ごとのJSONLから締切前オッズを読み込む(tmp_path):
+    _write(tmp_path, [_row(1, "15:12", {"単勝": {"1": 2.5}, "2連単": {"1-2": 5.0}})])
+    assert load_odds(tmp_path) == {("261229", 24, 1): {"単勝": {"1": 2.5}, "2連単": {"1-2": 5.0}}}
+
+
+def test_通知の対象にならない行は読み込まない(tmp_path):
     rows = [
-        {"day": "20261229", "venue": 24, "no": 1, "odds": {"単勝": {"1": 2.0}}},
-        {"day": "20261229", "venue": 24, "no": 1, "odds": {"単勝": {"1": 2.8}}},
+        _row(1, "15:12", {"単勝": {"1": 2.0}}, page_deadline="16:28"),  # 早すぎた行
+        _row(1, "16:23", {"単勝": {"1": 2.8}}, page_deadline="16:28"),  # 取り直した行
+        _row(2, "15:12", {"単勝": {"1": 2.0}}, page_deadline="16:28"),  # 早すぎた行だけで、取り直せなかった
+        _row(3, "15:12", {"単勝": {"1": 2.0}}, page_deadline="15:10"),  # ページの締切を過ぎてから取れた行
     ]
-    (tmp_path / "20261229.jsonl").write_text(
-        "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8"
+    _write(tmp_path, rows)
+    assert load_odds(tmp_path) == {("261229", 24, 1): {"単勝": {"1": 2.8}}}
+
+
+def test_買い目ごとに精算し_返還だけの買い目は的中に数えない():
+    race = _race(
+        order=(2, 3, 4),
+        void=frozenset({1}),
+        payouts={"単勝": {(2,): 250}, "複勝": {(2,): 130, (3,): 180}, "2連複": {(2, 3): 640}},
     )
-    loaded = load_odds(tmp_path)
-    assert loaded[("261229", 24, 1)]["単勝"] == {"1": 2.8}
+    picks = [
+        {"kind": "単勝", "ticket": "1", "yen": 100},  # 返還艇。100円が戻るだけ
+        {"kind": "単勝", "ticket": "2", "yen": 100},  # 的中 250円
+        {"kind": "複勝", "ticket": "4", "yen": 100},  # 外れ
+        {"kind": "2連複", "ticket": "2-3", "yen": 100},  # 的中 640円
+    ]
+    # (購入点数, 的中点数, 購入額, 払戻額)。払戻額は 100 + 250 + 0 + 640
+    assert settle_picks(race, picks) == (4, 2, 400, 990)
 
 
-def test_期待値が閾値を超えた組だけを買って回収率を計算する():
+def test_回収率と95パーセント幅をレース単位のばらつきから求める():
+    # レースごとの (購入点数, 的中点数, 購入額, 払戻額)。3レース目は買い目なし
+    result = summarize([(2, 1, 200, 300), (1, 0, 100, 0), (0, 0, 0, 0)])
+    assert (result["bets"], result["hits"], result["cost"], result["back"]) == (3, 1, 300, 300)
+    assert result["roi"] == pytest.approx(1.0)
+    # 回収率1.0のとき、レースごとの (払戻 − 購入) は +100, −100, 0
+    assert result["margin"] == pytest.approx(1.96 * (100**2 + 100**2) ** 0.5 / 300)
+
+
+def test_買い目が1点もなければ回収率を0として割り算をしない():
+    assert summarize([(0, 0, 0, 0)]) == {"bets": 0, "hits": 0, "cost": 0, "back": 0, "roi": 0.0, "margin": 0.0}
+
+
+def test_オッズの記録がある日ごとに_その日より前のレースだけで学習して通知ルールの買い目を精算する():
     races = [
-        _race(no=1, order=(1, 2, 3), payouts={"単勝": {(1,): 300}}),
-        _race(no=2, order=(2, 1, 3), payouts={"単勝": {(2,): 200}}),
+        _race(day="261227", no=1),
+        _race(day="261228", no=1, order=(1, 2, 3), payouts={"単勝": {(1,): 300}}),
+        _race(day="261228", no=2, order=(1, 2, 3), payouts={"単勝": {(1,): 300}}),  # オッズの記録がない
+        _race(day="261229", no=1, order=(3, 1, 2), payouts={"単勝": {(3,): 900}}),
     ]
-    # 1R: 1号艇 p=0.5, odds=3.0 -> EV=1.5 (的中, +300円)
-    # 2R: 1号艇 p=0.4, odds=3.0 -> EV=1.2 (外れ, 0円) / 2号艇 p=0.5, odds=2.0 -> EV=1.0 (閾値1.05未満で買わない)
-    probs = np.array(
-        [
-            [0.5, 0.1, 0.1, 0.1, 0.1, 0.1],
-            [0.4, 0.5, 0.025, 0.025, 0.025, 0.025],
-        ]
-    )
     odds_map = {
-        ("261229", 24, 1): {"単勝": {"1": 3.0, "2": 1.5}},
-        ("261229", 24, 2): {"単勝": {"1": 3.0, "2": 2.0}},
+        ("261228", 24, 1): {"単勝": {"1": 3.0, "2": 4.0}},  # 1号艇 0.5×3.0=1.50 → 買って的中 / 2号艇 0.2×4.0=0.80
+        ("261229", 24, 1): {"単勝": {"1": 2.5, "3": 30.0}},  # 1号艇 0.5×2.5=1.25 → 買って外れ / 3号艇は確率10%未満
+        ("261230", 24, 1): {"単勝": {"1": 3.0}},  # 成績がまだない日
     }
-    res = evaluate_ev(races, probs, "単勝", odds_map, threshold=1.05)
-    assert res["bets"] == 2
-    assert res["hits"] == 1
-    assert res["cost"] == 200
-    assert res["back"] == 300
-    assert np.isclose(res["roi"], 1.5)
+    trained = []
+
+    def fit_model(train):
+        trained.append([r.day for r in train])
+        return FixedModel([0.5, 0.2, 0.09, 0.09, 0.06, 0.06])
+
+    by_day = evaluate(races, odds_map, fit_model)
+    assert trained == [["261227"], ["261227", "261228", "261228"]]
+    assert by_day == {"261228": [(1, 1, 100, 300)], "261229": [(1, 0, 100, 0)]}
 
 
-def test_返還艇を含む組は100円戻りで精算する():
-    races = [_race(no=1, order=(2, 3, 4), void=frozenset({1}), payouts={"単勝": {(2,): 200}})]
-    probs = np.array([[0.5, 0.1, 0.1, 0.1, 0.1, 0.1]])
-    odds_map = {("261229", 24, 1): {"単勝": {"1": 3.0}}}
-    res = evaluate_ev(races, probs, "単勝", odds_map, threshold=1.0)
-    assert res["bets"] == 1
-    assert res["cost"] == 100
-    assert res["back"] == 100
-    assert np.isclose(res["roi"], 1.0)
+def test_検証は通知と同じく_学習でも予測でも展示タイムと風と波に左右されない():
+    races, _ = simulate(300, 1.0, 1.0)
+    races = [
+        replace(r, day="261228" if i < 250 else "261229", no=i, payouts={"単勝": {(r.order[0],): 300}})
+        for i, r in enumerate(races)
+    ]
+    other = [replace(r, exhibition=r.exhibition[::-1], wind=9, wave=9) for r in races]
+    # 1着確率が最大の艇は 1/6 以上なので、オッズ10倍なら必ず買い目になる
+    odds_map = {(r.day, r.venue, r.no): {"単勝": {str(b): 10.0 for b in range(1, 7)}} for r in races[250:]}
+    result = evaluate(races, odds_map)
+    assert result == evaluate(other, odds_map)
+    assert summarize(result["261229"])["bets"] >= 50
