@@ -11,7 +11,15 @@ from test_model import simulate
 from test_races import PROGRAM
 
 import zeebra.__main__ as main
-from zeebra.notify import find_picks, fit_notifier, format_message, notifier, race_picks, send_discord
+from zeebra.notify import (
+    find_picks,
+    fit_notifier,
+    format_message,
+    notifier,
+    race_picks,
+    send_discord,
+    target_stake,
+)
 from zeebra.races import _program
 from zeebra.schedule import JST
 from zeebra.tickets import order_probs
@@ -35,36 +43,30 @@ class FixedModel:
 MODEL = FixedModel([0.5, 0.2, 0.09, 0.09, 0.06, 0.06])
 
 
-def test_閾値を超える買い目を期待値順に上限件数まで返す():
-    probs_by_kind = {
-        "単勝": np.array([0.4, 0.2, 0.1, 0.1, 0.1, 0.1]),
-        "複勝": np.array([0.7, 0.3, 0.2, 0.2, 0.2, 0.2]),
-    }
-    odds = {
-        "単勝": {"1": 3.0, "2": 4.0},  # 1: EV=1.20, 2: EV=0.80
-        "複勝": {"1": [1.6, 1.9], "2": [3.8, 4.5]},  # 1: EV=1.12, 2: EV=1.14
-    }
-    picks = find_picks(probs_by_kind, odds, threshold=1.05, stake_yen=100, max_picks=2)
-    assert [(p["kind"], p["ticket"], p["yen"]) for p in picks] == [
-        ("単勝", "1", 100),
-        ("複勝", "2", 100),
-    ]
-    assert np.isclose(picks[0]["ev"], 1.2)
+def test_賭け金は確定オッズが0点7倍に下がっても利益が1000円以上になる100円単位の最小額():
+    assert [target_stake(o) for o in (5.0, 4.9, 6.0, 1.4)] == [400, 500, 400, None]
 
 
-def test_的中確率が20パーセントに満たない買い目は期待値が高くても選ばない():
-    probs_by_kind = {"2連単": np.array([0.2, 0.199])}
-    odds = {"2連単": {"1-2": 10.0, "1-3": 50.0}}  # EV は 1-2: 2.00, 1-3: 9.95
-    assert [p["ticket"] for p in find_picks(probs_by_kind, odds)] == ["1-2"]
+def test_条件を満たす買い目が2点あれば確率の高いほうの1点だけを返す():
+    probs_by_kind = {"2連単": np.array([0.32, 0.45])}
+    odds = {"2連単": {"1-2": 9.0, "1-3": 4.0}}  # EV は 1-2: 2.88, 1-3: 1.80
+    [pick] = find_picks(probs_by_kind, odds)
+    assert (pick["ticket"], pick["yen"]) == ("1-3", target_stake(4.0))
+
+
+def test_的中確率が30パーセントに満たない買い目は期待値が高くても選ばない():
+    odds = {"2連単": {"1-2": 50.0}}
+    assert find_picks({"2連単": np.array([0.299])}, odds) == []
+    assert [p["ticket"] for p in find_picks({"2連単": np.array([0.3])}, odds)] == ["1-2"]
 
 
 def test_期待値が1点5を超える買い目だけを選ぶ():
-    probs_by_kind = {"2連単": np.array([0.25, 0.25])}
-    odds = {"2連単": {"1-2": 6.0, "1-3": 6.1}}  # EV は 1-2: 1.500, 1-3: 1.525
-    assert [p["ticket"] for p in find_picks(probs_by_kind, odds)] == ["1-3"]
+    probs_by_kind = {"2連単": np.array([0.4])}
+    assert find_picks(probs_by_kind, {"2連単": {"1-2": 3.75}}) == []  # EV 1.500
+    assert [p["ticket"] for p in find_picks(probs_by_kind, {"2連単": {"1-2": 3.8}})] == ["1-2"]  # EV 1.520
 
 
-def test_通知ルールは単勝と複勝を選ばず2連単と2連複だけを選ぶ():
+def test_単勝と複勝のオッズがどれだけ高くても選ばず_返る1点は2連単か2連複():
     odds = {
         "単勝": {"1": 100.0},
         "複勝": {"1": [100.0, 120.0]},
@@ -72,17 +74,18 @@ def test_通知ルールは単勝と複勝を選ばず2連単と2連複だけを
         "2連複": {"1-2": 6.0},  # 確率 45%
     }
     model = FixedModel([0.6, 0.2, 0.05, 0.05, 0.05, 0.05])
-    assert sorted(p["kind"] for p in race_picks(model, SimpleNamespace(), odds)) == ["2連単", "2連複"]
+    [pick] = race_picks(model, SimpleNamespace(), odds)
+    assert pick["kind"] in ("2連単", "2連複")
 
 
 def test_通知メッセージに金額と根拠を含める():
-    picks = [{"kind": "単勝", "ticket": "1", "yen": 100, "prob": 0.4, "odds": 3.0, "ev": 1.2}]
+    picks = [{"kind": "2連単", "ticket": "1-2", "yen": 1200, "prob": 0.4, "odds": 3.0, "ev": 1.2}]
     msg = format_message("20261230", 24, 1, picks, page_deadline="15:17")
     assert "20261230" in msg
     assert "24場 1R" in msg
     assert "締切 15:17" in msg
-    assert "単勝 1: 100円" in msg
-    assert "EV 1.20" in msg
+    assert "2連単 1-2: 1,200円" in msg
+    assert "EV 1.20 / 的中で +1,320円見込み）" in msg
 
 
 def test_webhook_urlが空なら送信しない():
@@ -114,13 +117,13 @@ def test_webhookにJSONをPOSTする():
 def test_締切前オッズを受け取ると通知ルールの買い目を送る():
     sent = []
     on_odds = notifier(MODEL, ENTRIES, sent.append)
-    # 1-2 は 0.325×6.0=1.95 → 送る / 1-3 は確率 13.9% で20%未満
+    # 1-2 は 0.325×6.0=1.95 → 送る / 1-3 は確率 13.9% で30%未満
     odds = {"2連複": {"1-2": 6.0, "1-3": 30.0}}
     on_odds("20261230", 24, 1, odds, "2026-12-30T15:17:00+09:00", "15:17")
     [text] = sent
     assert text.splitlines() == [
         "[zeebra] 20261230 24場 1R（締切 15:17 / 展示・風波なし）",
-        "- 2連複 1-2: 100円（確率 32.5% / オッズ 6.00 / EV 1.95）",
+        "- 2連複 1-2: 400円（確率 32.5% / オッズ 6.00 / EV 1.95 / 的中で +1,280円見込み）",
     ]
 
 
@@ -133,7 +136,7 @@ def test_買い目がないレースと番組表にないレースは送らな�
 
 
 def test_通知の買い目は学習データの展示タイムと風と波に左右されない():
-    races, _ = simulate(300, 1.0, 1.0)
+    races, _ = simulate(300, 3.0, 3.0)  # 確率30%以上の組が出る強さ
     other = [replace(r, exhibition=r.exhibition[::-1], wind=9, wave=9) for r in races]
     odds = {"2連複": {f"{i}-{j}": 100.0 for i in range(1, 7) for j in range(i + 1, 7)}}
     a, b = [], []
@@ -168,7 +171,7 @@ def test_recordは当日より前の成績で学習し_買い目をWebhookへ送
     assert trained == [["261228", "261229"]]
     [(url, text)] = sent
     assert url == "https://example.com/hook"
-    assert "20261230 24場 1R" in text and "2連複 1-2: 100円" in text
+    assert "20261230 24場 1R" in text and "2連複 1-2: 400円" in text
     assert (tmp_path / "data/predictions/20261230.jsonl").exists()
 
 

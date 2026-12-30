@@ -1,10 +1,12 @@
 """通知ルールで買い目を選び、Discord Webhook へ通知する。
 
-通知ルール: 2連単・2連複のうち、締切前モデルの的中確率が20%以上で、確率 × 締切前オッズ > 1.5 の買い目を、
-期待値の高い順に1レース最大3点、各100円。
+通知ルール: 2連単・2連複のうち、締切前モデルの的中確率が30%以上で、確率 × 締切前オッズ > 1.5 の買い目から、
+確率のいちばん高い1点だけ（1レース1点）。賭け金は、確定オッズが締切前の0.7倍に下がっても
+的中の利益が 1,000 円以上になる最小額（100円単位）。
 """
 
 import json
+import math
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -17,8 +19,11 @@ from zeebra.tickets import TICKETS, ticket_probs
 KINDS = ("単勝", "複勝", "2連単", "2連複")  # 記録・集計する券種（変えない）
 # 通知する券種。締切5分前の単勝・複勝は票が少なく、確定までにオッズが大きく変わるので通知しない
 NOTIFY_KINDS = ("2連単", "2連複")
-MIN_PROB = 0.20  # 通知する買い目の的中確率の下限
+MIN_PROB = 0.30  # 通知する買い目の的中確率の下限。当たりやすい買い目だけにする
 MIN_EV = 1.5  # 通知する買い目の「確率 × 締切前オッズ」がこの値より大きいこと
+TARGET_PROFIT = 1000  # 的中したときの利益の目標（円）
+# 確定オッズ ÷ 締切5分前のオッズ の見込み。2026-12-30 に的中した6点の平均が 0.72。確定オッズの記録がたまったら見積もり直す
+FINAL_ODDS_RATIO = 0.7
 
 
 def _ticket_key(ticket):
@@ -30,8 +35,23 @@ def _odds_value(raw):
     return float(raw[0]) if isinstance(raw, list) else float(raw)
 
 
-def find_picks(probs_by_kind, odds, threshold=MIN_EV, stake_yen=100, max_picks=3, min_prob=MIN_PROB):
-    """的中確率が min_prob 以上で、確率 * オッズ > threshold の買い目を期待値順に上限件数まで返す。"""
+def target_stake(odds, profit=TARGET_PROFIT, ratio=FINAL_ODDS_RATIO):
+    """的中したときの利益が profit 円以上になる最小の賭け金（100円単位）。届かないオッズなら None。
+
+    確定オッズは締切前のオッズの ratio 倍まで下がると見込む。
+    """
+    gain = odds * ratio - 1  # 賭け金1円あたりの利益の見込み
+    if gain <= 0:
+        return None
+    # round は浮動小数の誤差で100円多くならないようにするため
+    return math.ceil(round(profit / gain, 6) / 100) * 100
+
+
+def find_picks(probs_by_kind, odds, threshold=MIN_EV, max_picks=1, min_prob=MIN_PROB):
+    """的中確率が min_prob 以上で、確率 * オッズ > threshold の買い目を、確率の高い順（同じなら期待値順）に上限件数まで返す。
+
+    賭け金は target_stake で決め、目標の利益に届かないオッズの買い目は含めない。
+    """
     picks = []
     for kind, probs in probs_by_kind.items():
         by_kind = odds.get(kind, {})
@@ -42,18 +62,19 @@ def find_picks(probs_by_kind, odds, threshold=MIN_EV, stake_yen=100, max_picks=3
                 continue
             odd = _odds_value(raw)
             ev = float(probs[j]) * odd
-            if probs[j] >= min_prob and ev > threshold:
+            yen = target_stake(odd)
+            if probs[j] >= min_prob and ev > threshold and yen is not None:
                 picks.append(
                     {
                         "kind": kind,
                         "ticket": key,
-                        "yen": int(stake_yen),
+                        "yen": yen,
                         "prob": float(probs[j]),
                         "odds": odd,
                         "ev": ev,
                     }
                 )
-    picks.sort(key=lambda p: -p["ev"])
+    picks.sort(key=lambda p: (-p["prob"], -p["ev"]))
     return picks[:max_picks]
 
 
@@ -128,8 +149,10 @@ def format_message(day, venue, no, picks, scheduled_deadline=None, page_deadline
     deadline = page_deadline or (scheduled_deadline[11:16] if scheduled_deadline else "不明")
     lines = [f"[zeebra] {day} {int(venue):02d}場 {int(no)}R（締切 {deadline} / 展示・風波なし）"]
     for p in picks:
+        profit = round(p["yen"] * p["odds"] * FINAL_ODDS_RATIO) - p["yen"]
         lines.append(
-            f"- {p['kind']} {p['ticket']}: {p['yen']}円（確率 {p['prob']:.1%} / オッズ {p['odds']:.2f} / EV {p['ev']:.2f}）"
+            f"- {p['kind']} {p['ticket']}: {p['yen']:,}円（確率 {p['prob']:.1%} / オッズ {p['odds']:.2f} / "
+            f"EV {p['ev']:.2f} / 的中で +{profit:,}円見込み）"
         )
     return "\n".join(lines)
 

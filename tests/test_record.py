@@ -34,7 +34,7 @@ class Clock:
 
 def test_recordは記録して通知し_再起動しても重ねず_evはその買い目を精算する(tmp_path, monkeypatch, capsys):
     clock, sent = Clock(datetime(2026, 12, 30, 8, 20, tzinfo=JST)), []
-    train, _ = simulate(300, 1.0, 1.0)
+    train, _ = simulate(300, 3.0, 3.0)  # 確率30%以上の買い目が出る強さ
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("DISCORD_WEBHOOK_URL", "https://example.com/hook")
     monkeypatch.setattr(main, "load_program", lambda day, data: PROGRAM)
@@ -63,10 +63,10 @@ def test_recordは記録して通知し_再起動しても重ねず_evはその�
     [text] = sent
     header, *picks = text.splitlines()
     assert header == "[zeebra] 20261230 24場 1R（締切 15:17 / 展示・風波なし）"
-    assert 1 <= len(picks) <= 3
-    assert len(pred["picks"]) == len(picks)
-    tickets = [pick.split(":")[0].split()[-1] for pick in picks]  # "- 2連単 1-3: 100円（…" の "1-3"
-    assert all(": 100円（" in pick for pick in picks)
+    [bought] = pred["picks"]
+    assert len(picks) == 1
+    tickets = [pick.split(":")[0].split()[-1] for pick in picks]  # "- 2連単 1-3: 400円（…" の "1-3"
+    assert f": {bought['yen']:,}円（" in picks[0]
     assert not any("5" in ticket for ticket in tickets)  # 欠場の5号艇は買わない
 
     final_path = tmp_path / "data/odds/final/20261230.jsonl"
@@ -81,7 +81,7 @@ def test_recordは記録して通知し_再起動しても重ねず_evはその�
     assert capsys.readouterr().out == with_final
     day = next(line for line in with_final.splitlines() if line.startswith("| 261230 |"))
     bets, _, cost = (int(cell) for cell in day.split("|")[2:5])
-    assert (bets, cost) == (len(picks), 100 * len(picks))
+    assert (bets, cost) == (1, bought["yen"])
 
 
 def test_finalコマンドはその日の番組表のレースの確定オッズを取る(monkeypatch):

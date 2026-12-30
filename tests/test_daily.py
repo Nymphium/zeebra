@@ -108,12 +108,12 @@ def test_evaluate_dayはML精度とEV検証と保存済みライブ予測を別�
     assert metric["races"] == 2
     assert metric["win_hit_rate"] == pytest.approx(0.5)
     assert metric["odds_races"] == 1
-    assert metric["ev"]["back"] == 300 and metric["ev"]["cost"] == 100
+    assert metric["ev"]["back"] == 1200 and metric["ev"]["cost"] == 400
     assert metric["live_races"] == 1
     assert metric["live"]["back"] == 300 and metric["live"]["cost"] == 100
     assert metric["live_win_hit_rate"] == pytest.approx(1.0)
     assert {row["source"] for row in picks} == {"ev", "live"}
-    assert metric["ev_by_kind"]["2連複"] == {"bets": 1, "hits": 1, "cost": 100, "back": 300}
+    assert metric["ev_by_kind"]["2連複"] == {"bets": 1, "hits": 1, "cost": 400, "back": 1200}
 
 
 def test_update_daily_metricsは増分更新し_後から予測が足された日だけ再計算する(tmp_path):

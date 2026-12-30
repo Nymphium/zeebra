@@ -88,7 +88,7 @@ def test_オッズの記録がある日ごとに_その日より前のレース�
     ]
     odds_map = {
         ("261228", 24, 1): {"2連複": {"1-2": 6.0}},  # 0.325×6.0=1.95 → 買って的中
-        ("261229", 24, 1): {"2連複": {"1-2": 5.0, "1-3": 30.0}},  # 1.63 → 買って外れ / 1-3 は確率20%未満
+        ("261229", 24, 1): {"2連複": {"1-2": 5.0, "1-3": 30.0}},  # 1.63 → 買って外れ / 1-3 は確率30%未満
         ("261230", 24, 1): {"2連複": {"1-2": 6.0}},  # 成績がまだない日
     }
     trained = []
@@ -99,17 +99,17 @@ def test_オッズの記録がある日ごとに_その日より前のレース�
 
     by_day = evaluate(races, odds_map, fit_model)
     assert trained == [["261227"], ["261227", "261228", "261228"]]
-    assert by_day == {"261228": [(1, 1, 100, 300)], "261229": [(1, 0, 100, 0)]}
+    assert by_day == {"261228": [(1, 1, 400, 1200)], "261229": [(1, 0, 400, 0)]}
 
 
 def test_検証は通知と同じく_学習でも予測でも展示タイムと風と波に左右されない():
-    races, _ = simulate(350, 1.0, 1.0)
+    races, _ = simulate(350, 3.0, 3.0)
     races = [
         replace(r, day="261228" if i < 250 else "261229", no=i, payouts={"単勝": {(r.order[0],): 300}})
         for i, r in enumerate(races)
     ]
     other = [replace(r, exhibition=r.exhibition[::-1], wind=9, wave=9) for r in races]
-    quinella = {f"{i}-{j}": 100.0 for i in range(1, 7) for j in range(i + 1, 7)}  # 確率20%以上の組は必ず買い目になる
+    quinella = {f"{i}-{j}": 100.0 for i in range(1, 7) for j in range(i + 1, 7)}  # オッズが高いので確率の条件だけで買う
     exacta = {f"{i}-{j}": 100.0 for i in range(1, 7) for j in range(1, 7) if i != j}
     odds_map = {(r.day, r.venue, r.no): {"2連複": quinella, "2連単": exacta} for r in races[250:]}
     result = evaluate(races, odds_map)
