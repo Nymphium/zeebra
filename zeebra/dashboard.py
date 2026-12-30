@@ -771,6 +771,27 @@ def _venue_card_html(
     return f'<div style="{wrapper_style}">{line1}{line2}{line3}{line4}</div>'
 
 
+def _next_deadline_html(row, has_card):
+    label = '<div style="font-size: 0.875rem;">次の締切</div>'
+    if row is None:
+        return f'{label}<div style="font-size: 2.25rem;">なし</div>'
+    race = f"{venue_label(row['venue'])} {row['no']}R {row['race_title']}".strip()
+    race = html.escape(race)
+    if has_card:
+        race = f'<a style="color: inherit;" href="#venue-{row["venue"]}">{race}</a>'
+    if row["picks"]:
+        status = row["ev_label"]
+    else:
+        status = "見送り" if row["recorded"] else "判定前"
+    return (
+        f"{label}"
+        '<div style="display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 0.75rem; '
+        'overflow-wrap: anywhere;">'
+        f'<span style="font-size: 2.25rem;">{row["deadline_str"]}</span><span>{race}</span><span>{status}</span>'
+        "</div>"
+    )
+
+
 def _build_pick_entries(rows):
     pick_entries = []
     for row in rows:
@@ -817,18 +838,15 @@ def _render_today(data_dir, status, *, now=None):
     total_races = len(ordered_races)
     recorded_count = len(odds_today)
     remaining = [r for r in today_rows if not r["finished"] and not r["recorded"]]
-    if remaining:
-        nxt = remaining[0]
-        title_part = f" {nxt['race_title']}" if nxt["race_title"] else ""
-        next_deadline = f"{nxt['deadline_str']} ({venue_label(nxt['venue'])} {nxt['no']}R{title_part})"
-    else:
-        next_deadline = "なし"
+    nxt = next((r for r in today_rows if not r["finished"]), None)
+    active_venues_set = set(meetings) | {r.venue for r in ordered_races}
 
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3, c4 = st.columns([1, 1, 1, 3])
     c1.metric("当日予定", f"{total_races} R" if total_races else "番組表なし")
     c2.metric("オッズ記録済", f"{recorded_count} R")
     c3.metric("残り予定", f"{len(remaining)} R")
-    c4.metric("次の締切", next_deadline)
+    with c4:
+        st.html(_next_deadline_html(nxt, nxt is not None and nxt["venue"] in active_venues_set))
 
     if total_races:
         st.progress(
@@ -852,7 +870,6 @@ def _render_today(data_dir, status, *, now=None):
             "まだ日次評価キャッシュがありません。`uv run python -m zeebra daily` を実行すると精度・収支が表示されます。"
         )
 
-    active_venues_set = set(meetings) | {r.venue for r in ordered_races}
     all_today_venues = active_venues_set | {r["venue"] for r in today_rows}
 
     weather_by_venue = _load_venue_weather(tuple(sorted(active_venues_set))) if active_venues_set else {}
@@ -922,8 +939,10 @@ def _render_today(data_dir, status, *, now=None):
             with st.container(border=True):
                 left_col, right_col = st.columns([5.2, 1.3], vertical_alignment="center")
                 with left_col:
+                    # scroll-margin-top は Streamlit の固定バーとカード内の余白の分
                     st.markdown(
-                        _venue_card_html(
+                        f'<div id="venue-{venue}" style="scroll-margin-top: 6rem;">'
+                        + _venue_card_html(
                             title=card_title,
                             venue_header=header,
                             progress_text=progress_text,
@@ -932,7 +951,8 @@ def _render_today(data_dir, status, *, now=None):
                             all_finished=v_all_finished,
                             has_upcoming_ev=v_has_upcoming_ev,
                             bar_metrics=bar_metrics,
-                        ),
+                        )
+                        + "</div>",
                         unsafe_allow_html=True,
                     )
                 with right_col:
