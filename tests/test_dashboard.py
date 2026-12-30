@@ -263,6 +263,10 @@ def test_当日モニタは当日JSONLだけを読み壊れた過去JSONLを無�
     # 通知対象外が除外されたことがキャプションに出る
     assert any("除外" in c.value for c in at.caption)
 
+    # 件数は全日のファイルから数えるので、読めないファイルがあれば古い値を出さずに読取不可にする
+    assert metrics_by_label["オッズ記録済R"].value == "読取不可"
+    assert metrics_by_label["ライブ予測記録済R"].value == "読取不可"
+
 
 def test_壊れた番組表lzhでもクラッシュせず警告を出して全タブを描画する(tmp_path, monkeypatch):
     today = datetime.now(JST).strftime("%Y%m%d")
@@ -1508,12 +1512,25 @@ def test_運用ログタブは判断に使える4KPIとファイル数キャプ�
                 "total_result_days": 30,
                 "latest_result_day": (today - timedelta(days=1)).strftime("%y%m%d"),
                 "evaluated_days": 1,
-                "odds_races": 300,
-                "prediction_races": 25,
+                # 朝の集計時点の値。指標は記録ファイルから数えるので使われない
+                "odds_races": 0,
+                "prediction_races": 0,
             }
         ),
         encoding="utf-8",
     )
+
+    day = today.strftime("%Y%m%d")
+    row = {
+        "captured_at": f"{today.isoformat()}T10:25:00+09:00",
+        "day": day,
+        "venue": 24,
+        "odds": {"単勝": {"1": 2.2}},
+        "scheduled_deadline": f"{today.isoformat()}T10:30:00+09:00",
+    }
+    # 1R の行は2つあるが1件と数える
+    _write_jsonl(tmp_path / "odds" / f"{day}.jsonl", [row | {"no": no} for no in (1, 1, 2, 3)])
+    _write_jsonl(tmp_path / "predictions" / f"{day}.jsonl", [row | {"no": no} for no in (1, 1, 2)])
 
     monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
     monkeypatch.setattr("zeebra.races._extract", lambda _path: "")
@@ -1540,11 +1557,11 @@ def test_運用ログタブは判断に使える4KPIとファイル数キャプ�
     assert ops_metrics["成績 / 番組表の欠損"].color == gray
     assert not ops_tab.warning
 
-    assert ops_metrics["オッズ記録済R"].value == "300 R"
-    assert ops_metrics["オッズ記録済R"].delta == "EV検証目安 1,500R の 20.0%"
+    assert ops_metrics["オッズ記録済R"].value == "3 R"
+    assert ops_metrics["オッズ記録済R"].delta == "EV検証目安 1,500R の 0.2%"
     assert ops_metrics["オッズ記録済R"].color == gray
 
-    assert ops_metrics["ライブ予測記録済R"].value == "25 R"
+    assert ops_metrics["ライブ予測記録済R"].value == "2 R"
     assert ops_metrics["ライブ予測記録済R"].delta == "結果突合済 10 R"
     assert ops_metrics["ライブ予測記録済R"].color == gray
 

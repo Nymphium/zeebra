@@ -18,7 +18,9 @@ import pandas as pd
 import streamlit as st
 
 from zeebra.daily import format_day, load_jsonl
+from zeebra.ev import load_odds
 from zeebra.notify import KINDS, MIN_EV, MIN_PROB, notify_flag, set_notify
+from zeebra.predictions import load_predictions
 from zeebra.races import _extract
 from zeebra.schedule import JST, notifiable
 from zeebra.venue_info import VENUE_INFO, fetch_weather, parse_meetings
@@ -1425,6 +1427,19 @@ def _summarize_archive(data_dir, today=None):
     }
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def _count_recorded_races(data_dir_str):
+    """(オッズ, 予測) の記録済みレース数を返す。読めないファイルがある側は None。"""
+    data_dir = Path(data_dir_str)
+    counts = []
+    for load, name in ((load_odds, "odds"), (load_predictions, "predictions")):
+        try:
+            counts.append(len(load(data_dir / name)))
+        except (OSError, UnicodeDecodeError):
+            counts.append(None)
+    return tuple(counts)
+
+
 def _render_ops(data_dir, status, df):
     today = datetime.now(JST).date()
     archive = _summarize_archive(data_dir, today)
@@ -1456,9 +1471,14 @@ def _render_ops(data_dir, status, df):
         missing_delta = f"欠損なし / {today_program_label}"
         missing_delta_color = "off"
 
-    odds_races = int(status.get("odds_races") or 0)
-    odds_pct = odds_races / _EV_TARGET_RACES
-    pred_races = int(status.get("prediction_races") or 0)
+    odds_races, pred_races = _count_recorded_races(str(data_dir))
+    odds_value = "読取不可" if odds_races is None else f"{odds_races:,} R"
+    odds_delta = (
+        "記録ファイルを確認"
+        if odds_races is None
+        else f"EV検証目安 {_EV_TARGET_RACES:,}R の {odds_races / _EV_TARGET_RACES:.1%}"
+    )
+    pred_value = "読取不可" if pred_races is None else f"{pred_races:,} R"
     live_matched = int(df["live_races"].sum()) if not df.empty and "live_races" in df.columns else 0
 
     c1, c2, c3, c4 = st.columns(4)
@@ -1472,13 +1492,13 @@ def _render_ops(data_dir, status, df):
     )
     c3.metric(
         "オッズ記録済R",
-        f"{odds_races:,} R",
-        delta=f"EV検証目安 {_EV_TARGET_RACES:,}R の {odds_pct:.1%}",
+        odds_value,
+        delta=odds_delta,
         delta_color="off",
     )
     c4.metric(
         "ライブ予測記録済R",
-        f"{pred_races:,} R",
+        pred_value,
         delta=f"結果突合済 {live_matched:,} R",
         delta_color="off",
     )
