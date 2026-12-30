@@ -1150,7 +1150,8 @@ def test_開催場カードのボタン押下でモーダルにどこに何枚�
     assert at.button(key="venue_card_22").label == "かけ方を見る"
     assert "selected_venue" not in at.session_state
     assert any(
-        "全3場。これからのアツいレースを先頭に、ほかは締切時刻順（行クリックで1レース詳細）" in c.value
+        "全3場。これからのアツいレースを先頭に、ほかは締切時刻順（行クリックで1レース詳細、更新は再読み込み）"
+        in c.value
         for c in at.caption
     )
     timeline_el = next(d for d in at.dataframe if "注目EV" in d.value.columns)
