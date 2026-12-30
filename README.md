@@ -11,7 +11,7 @@ uv run python -m zeebra fetch 120   # 昨日までの120日分を data/ に取�
 uv run python -m zeebra daily       # 直近7日の結果取得と、直近14日の ML 精度・EV 検証キャッシュ更新（data/metrics/）
 uv run python -m zeebra backtest    # 学習と、買い方の比較（2026-08-02以前の成績が data/ に必要）
 uv run python -m zeebra odds 20261229 24 1  # 1レース分の単勝・複勝・2連単・2連複オッズを data/odds/ に追記
-uv run python -m zeebra record      # 当日の各レースの締切5分前にオッズと予測を記録（data/odds/・data/predictions/）し、設定時は Discord に通知。そのあと確定オッズを data/odds/final/ に記録
+uv run python -m zeebra record      # 当日の各レースの締切5分前にオッズと予測を記録（data/odds/・data/predictions/）し、設定時は Discord に通知。締切60分前・15分前・2分前のオッズも記録する。そのあと確定オッズを data/odds/final/ に記録
 uv run python -m zeebra final 20261230  # その日の確定オッズのうち、未取得のレースを data/odds/final/ に記録
 uv run python -m zeebra ev          # 記録したオッズと成績で、通知ルールの買い目を日別に精算
 uv run python -m streamlit run zeebra/dashboard.py  # LAN 内から閲覧できるモニタを起動（http://<ホストIP>:8501）
@@ -22,9 +22,21 @@ uv run pytest
 
 `record` は起動時に `data/` にある当日より前の成績で締切前モデルを学習し、オッズを記録するたびに予測確率と買い目を `data/predictions/YYYYMMDD.jsonl` に追記する。環境変数 `DISCORD_WEBHOOK_URL` があると、あわせて通知ルールに合う買い目を Discord に送る。公式ページの締切予定が番組表より遅くて取り直すことになった早すぎる記録と、ページの締切を過ぎてから取れた記録は対象にしない。送信に失敗したときは理由を1行出力し、送り直さずに予測ログとオッズの記録を続ける。
 
+### オッズを記録する時点
+
+| 時点 | 保存先 | 通知 |
+|---|---|---|
+| 締切60分前 | `data/odds/lead60/YYYYMMDD.jsonl` | しない |
+| 締切15分前 | `data/odds/lead15/YYYYMMDD.jsonl` | しない |
+| 締切5分前 | `data/odds/YYYYMMDD.jsonl` | する |
+| 締切2分前 | `data/odds/lead2/YYYYMMDD.jsonl` | しない |
+| 確定 | `data/odds/final/YYYYMMDD.jsonl` | しない |
+
+行の形式はどれも同じで、生ページは各保存先の `raw/` に置く。実際に締切の何分前に取れたかは、行の `captured_at` と `page_deadline` で分かる（指定の時刻を過ぎてから起動したレースはすぐに取るので、指定より締切に近くなる）。公式サイトへのリクエストは1日あたり約1,900件（約190レース × 5時点 × 2ページ）で、最大4件を同時に取る。
+
 ### 確定オッズ
 
-`record` は締切前の記録が全部終わったあと、各レースの締切5分後以降に単勝・複勝・2連単・2連複のオッズを取り直し、`data/odds/final/YYYYMMDD.jsonl`（生ページは `data/odds/final/raw/`）に保存する。公式サイトへのリクエストは約2倍になる（1日あたり約380件が約770件）。取れなかったレースは `final YYYYMMDD` で取り直せる。過去の日も指定できる。
+`record` は締切前の記録が全部終わったあと、各レースの締切5分後以降に単勝・複勝・2連単・2連複のオッズを取り直し、`data/odds/final/YYYYMMDD.jsonl`（生ページは `data/odds/final/raw/`）に保存する。取れなかったレースは `final YYYYMMDD` で取り直せる。過去の日も指定できる。
 
 ### 日次評価（daily）とダッシュボード
 

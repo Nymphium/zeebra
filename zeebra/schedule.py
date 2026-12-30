@@ -168,7 +168,7 @@ def run_schedule(
             sleep(wait)
         if now() >= deadline:
             continue
-        label = f"{race.day} v{race.venue:02d} {race.no}R"
+        label = f"{race.day} v{race.venue:02d} {race.no}R -{lead_minutes}m"
         try:
             row = fetch(race.day, race.venue, race.no, out_dir=out_dir, scheduled_deadline=race.deadline.isoformat())
             # 再起動後の判断と食い違わないよう、取り直しも通知も保存した行の時刻で決める

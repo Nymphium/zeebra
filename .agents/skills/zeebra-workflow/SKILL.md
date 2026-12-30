@@ -14,7 +14,9 @@ disable-model-invocation: true
    ```sh
    uv run python -m zeebra record
    ```
-   - `data/bYYMMDD.lzh` が無ければ公式配布元から1件取得し、各レースの締切5分前に `oddstf` と `odds2tf`（間2秒待機）を取得して `data/odds/YYYYMMDD.jsonl` に追記する。
+   - `data/bYYMMDD.lzh` が無ければ公式配布元から1件取得し、各レースの締切5分前に `oddstf` と `odds2tf`（間2秒待機）を取得して `data/odds/YYYYMMDD.jsonl` に追記する。通知するのはこの行だけ。
+   - 締切60分前・15分前・2分前のオッズも同時に記録し、それぞれ `data/odds/lead60/`・`data/odds/lead15/`・`data/odds/lead2/` の `YYYYMMDD.jsonl`（生ページは各 `raw/`）に保存する。確定オッズは `data/odds/final/`。
+   - 締切前の記録のログには時点が付く（`recorded 20261230 v14 1R -5m`）。`-60m` の `error` は、発売前でオッズ欄がないページでも出る。`-5m` の `error` は取得の失敗として調べる。
    - 別の日や締切何分前かを指定する場合: `uv run python -m zeebra record 20261229 3`
    - 1レースだけ動作確認する場合: `uv run python -m zeebra odds 20261229 24 1`
    - 取得した2ページの生HTMLは、読み取る前に `data/odds/raw/YYYYMMDD/<場2桁>_<レース2桁>_<取得開始のHHMMSS>_<oddstf|odds2tf>.html.gz` へ保存する。
@@ -40,6 +42,6 @@ disable-model-invocation: true
 - 確定オッズは `data/odds/final/YYYYMMDD.jsonl`（生ページは `data/odds/final/raw/`）に保存する。`record` は締切前の記録が全部終わってから取る。取れなかったレースの取り直しや過去の日の取得は `uv run python -m zeebra final 20261230`（取得済みのレースは飛ばす）。
 - 確定オッズのファイルには、締切が遅れた日の発売中の行も残る。確定の行かどうかは `zeebra/schedule.py` の `is_final`（ページの締切予定の5分後以降に取れた行）で決まる。
 - `data/` 以下（`b*.lzh`, `k*.lzh`, `odds/*.jsonl`, `odds/raw/`）は git 管理外。公式データの再配布を避ける。
-- `record` は1レースあたり `boatrace.jp` へ2リクエスト（2秒間隔）送り、確定オッズの取得でさらに2リクエスト送る。締切前の約300リクエスト（1日150レース前後）は8:32〜22:54に分散し、確定オッズはそのあとに取る。取り直すレースはさらに2リクエスト送る。
-- 生ページは gzip 後で1ページ約8KB、1レース（2ページ）で約16KB。1日150〜220レースで約2.5〜3.5MB、1年で約1.1GB 増える。消すと、JSONL に行のないレースのオッズは復元できない。
+- `record` は1レースの1時点あたり `boatrace.jp` へ2リクエスト（2秒間隔）送る。締切前の4時点と確定で1日あたり約1,900リクエスト（約190レース × 5時点 × 2ページ）になり、締切前は最大4件を同時に取る。確定オッズは締切前の記録がすべて終わってから取る。取り直すレースはさらに2リクエスト送る。
+- 生ページは gzip 後で1ページ約8KB、1レース（2ページ）で約16KB。1日150〜220レース × 5時点で約12〜18MB、1年で約5.5GB 増える。消すと、JSONL に行のないレースのオッズは復元できない。
 - モデルや特徴量を選ぶときは学習・選定期間（`train` / `choose`）だけで判断し、最終評価期間（`final`）は最後に一度だけ見る。

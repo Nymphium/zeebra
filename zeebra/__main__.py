@@ -2,6 +2,7 @@
 
 import os
 import sys
+import threading
 from datetime import datetime
 from pathlib import Path
 
@@ -24,6 +25,8 @@ DATA = Path("data")
 TRAIN_END = "260802"
 CHOOSE = ("260803", "261014")
 FINAL = ("261015", "261226")
+# 通知に使う5分前のほかにオッズを記録する時点（締切の何分前か）
+SNAPSHOT_LEADS = (60, 15, 2)
 
 
 def fetch(days):
@@ -177,7 +180,20 @@ def record(day, lead_minutes=5):
     program_text = load_program(day, DATA)
     races = parse_schedule(program_text, day)
     on_odds = _make_on_odds(day, program_text, os.environ.get("DISCORD_WEBHOOK_URL", ""), lead_minutes=lead_minutes)
+    # 1本の順番待ちでは取得が締切に間に合わないので、時点ごとにスレッドを分ける
+    threads = [
+        # daemon: 通知する記録が落ちたらプロセスごと終わらせ、systemd に再起動させる
+        threading.Thread(
+            target=run_schedule, args=(races, DATA / "odds" / f"lead{m}"), kwargs={"lead_minutes": m}, daemon=True
+        )
+        for m in SNAPSHOT_LEADS
+        if m != lead_minutes
+    ]
+    for thread in threads:
+        thread.start()
     run_schedule(races, DATA / "odds", lead_minutes=lead_minutes, on_odds=on_odds)
+    for thread in threads:
+        thread.join()
     # 締切前の取得を遅らせないように、全部終わってから確定オッズを取る
     run_final(races, DATA / "odds" / "final")
 

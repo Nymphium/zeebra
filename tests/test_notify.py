@@ -133,6 +133,7 @@ def _record(monkeypatch, load, webhook="https://example.com/hook"):
     monkeypatch.setattr(main, "load", load)
     monkeypatch.setattr(main, "run_schedule", lambda races, out_dir, **kwargs: calls.append((races, kwargs)))
     monkeypatch.setattr(main, "run_final", lambda races, out_dir: None)
+    monkeypatch.setattr(main, "SNAPSHOT_LEADS", ())
     main.record("20261230")
     [(races, kwargs)] = calls
     assert [(r.venue, r.no) for r in races] == [(24, 1)]

@@ -65,6 +65,14 @@ def test_締切前の時刻まで待機して対象レースを順に記録す�
     assert recorded_keys(tmp_path, "20261229") == {(24, 1), (24, 2)}
 
 
+def test_締切60分前の記録はその時刻に取り_出力に時点が入る(tmp_path, capsys):
+    recorder = Recorder(tmp_path, datetime(2026, 12, 29, 9, 0, tzinfo=JST), {})
+    races = parse_schedule(PROGRAM, "20261229")[:1]
+    run_schedule(races, out_dir=tmp_path, lead_minutes=60, now=recorder.now, sleep=recorder.sleep, fetch=recorder.fetch)
+    assert recorder.fetched == [(2, 1, "09:30")]
+    assert capsys.readouterr().out.splitlines() == ["recorded 20261229 v02 1R -60m"]
+
+
 def test_記録済みレースをスキップして再開できる(tmp_path):
     races = parse_schedule(PROGRAM, "20261229")
     save_snapshot(tmp_path, "20261229", 24, 1, {"単勝": {"1": 1.5}}, captured_at="2026-12-29T15:12:00+09:00")
@@ -228,10 +236,10 @@ def test_通知が失敗してもそのレースは記録済みで後続レー�
     assert recorder.fetched == [(24, 1, "15:12"), (24, 2, "15:40")]
     assert recorded_keys(tmp_path, "20261229") == {(24, 1), (24, 2)}
     assert capsys.readouterr().out.splitlines() == [
-        "recorded 20261229 v24 1R",
-        "notify error 20261229 v24 1R: OSError: 接続 できません",
-        "recorded 20261229 v24 2R",
-        "notify error 20261229 v24 2R: OSError: 接続 できません",
+        "recorded 20261229 v24 1R -5m",
+        "notify error 20261229 v24 1R -5m: OSError: 接続 できません",
+        "recorded 20261229 v24 2R -5m",
+        "notify error 20261229 v24 2R -5m: OSError: 接続 できません",
     ]
 
 
