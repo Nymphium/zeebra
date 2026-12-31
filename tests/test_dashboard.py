@@ -11,6 +11,8 @@ import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 from zeebra.daily import _write_jsonl
+from zeebra.dashboard import _with_provisional
+from zeebra.predictions import save_prediction
 from zeebra.schedule import JST
 from zeebra.venue_info import MeetingInfo, RaceDetail
 
@@ -1987,3 +1989,50 @@ def test_通知スイッチはファイルの状態を表示し_描画だけで�
     at.run(timeout=15)
     assert at.toggle(key="notify_on").value is False
     assert flag.exists()
+
+
+def _today_data(data_dir, day, *, picks=True):
+    """day のレース2件の予測と、1件目の結果を置く。"""
+    pick = {"kind": "2連単", "ticket": "1-2", "yen": 300, "prob": 0.4, "odds": 4.0, "ev": 1.6}
+    for venue in (1, 2):
+        save_prediction(data_dir / "predictions", day, venue, 1, [0.5] + [0.1] * 5, [pick] if picks else [])
+    (data_dir / "results").mkdir(exist_ok=True)
+    result = {"venue": 1, "no": 1, "order": [1, 2, 3], "void": [], "payouts": {"2連単": {"1-2": 500}}}
+    (data_dir / "results" / f"{day}.jsonl").write_text(json.dumps(result) + "\n")
+
+
+def test_日次集計より新しい日の買い目を速報として足し_点数を説明する(tmp_path):
+    _today_data(tmp_path, "20261231")
+
+    daily_rows, picks_rows, notes = _with_provisional([_sample_daily_row(day="261230")], _sample_picks(), tmp_path)
+
+    assert [row["day"] for row in daily_rows] == ["261230", "261231"]
+    assert daily_rows[1]["live"]["back"] == 1500
+    assert [(p["day"], p["venue"], p["back"]) for p in picks_rows[len(_sample_picks()) :]] == [("261231", 1, 1500)]
+    [note] = notes
+    assert note == (
+        "2026-12-31 は速報です: 買い目 2 点のうち 1 点が結果待ち。"
+        "レースごとの結果ページで精算していて、翌朝の日次集計で確定値に置き換わります。"
+    )
+
+
+def test_日次集計にある日は速報で足さない(tmp_path):
+    _today_data(tmp_path, "20261231")
+    rows = [_sample_daily_row(day="261231")]
+    assert _with_provisional(rows, [], tmp_path) == (rows, [], [])
+
+
+def test_買い目のない日は速報で足さない(tmp_path):
+    _today_data(tmp_path, "20261231", picks=False)
+    assert _with_provisional([], [], tmp_path) == ([], [], [])
+
+
+def test_EV収支タブは日次集計がなくても当日の速報を表示する(tmp_path, monkeypatch):
+    _today_data(tmp_path, "20261231")
+    monkeypatch.setenv("ZEEBRA_DATA_DIR", str(tmp_path))
+
+    at = AppTest.from_file(APP_PATH, default_timeout=30).run()
+
+    assert not at.exception
+    assert any(c.value.startswith("2026-12-31 は速報です") for c in at.caption)
+    assert ("払戻額", "1,500 円") in [(m.label, m.value) for m in at.metric]

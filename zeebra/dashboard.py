@@ -17,11 +17,12 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-from zeebra.daily import format_day, load_jsonl
+from zeebra.daily import format_day, load_jsonl, provisional_day
 from zeebra.ev import load_odds
 from zeebra.notify import KINDS, MIN_EV, MIN_PROB, notify_flag, set_notify
 from zeebra.predictions import load_predictions
 from zeebra.races import _extract
+from zeebra.results import load_results
 from zeebra.schedule import JST, notifiable
 from zeebra.venue_info import VENUE_INFO, fetch_weather, parse_meetings
 
@@ -123,7 +124,7 @@ def _load_day_jsonl_records(path_str, mtime_ns, size, *, only_notifiable=True, r
                     records[key] = row
                 except (json.JSONDecodeError, KeyError, TypeError, ValueError):
                     continue
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return {}, 0
     return records, len(all_keys)
 
@@ -1384,6 +1385,39 @@ def _render_ev(daily_rows, df, picks_rows):
         st.dataframe(show_picks, hide_index=True, width="stretch")
 
 
+def _with_provisional(daily_rows, picks_rows, data_dir):
+    """日次集計より新しい日の買い目を速報として足し、(日次の行, 買い目の明細, 説明) を返す。"""
+    daily_rows, picks_rows, notes = list(daily_rows), list(picks_rows), []
+    latest = max((r["day"] for r in daily_rows), default="")
+    for path in sorted((data_dir / "predictions").glob("*.jsonl")):
+        day = path.stem
+        if day[2:] <= latest:
+            continue
+        predictions, _ = _today_records(data_dir / "predictions", day)
+        metric, picks, pending = provisional_day(day[2:], predictions, load_results(data_dir / "results", day))
+        total = len(picks) + pending
+        if not total:
+            continue
+        daily_rows.append(metric)
+        picks_rows.extend(picks)
+        notes.append(
+            f"{format_day(day)} は速報です: 買い目 {total} 点のうち {pending} 点が結果待ち。"
+            "レースごとの結果ページで精算していて、翌朝の日次集計で確定値に置き換わります。"
+        )
+    return daily_rows, picks_rows, notes
+
+
+@st.fragment(run_every=REFRESH_SECONDS)
+def _render_ev_live(data_dir):
+    metrics_dir = data_dir / "metrics"
+    daily_rows, picks_rows, notes = _with_provisional(
+        load_jsonl(metrics_dir / "daily.jsonl"), load_jsonl(metrics_dir / "picks.jsonl"), data_dir
+    )
+    for note in notes:
+        st.caption(note)
+    _render_ev(daily_rows, _daily_dataframe(daily_rows), picks_rows)
+
+
 _ARCHIVE_NAME_RE = re.compile(r"^([kb])(\d{6})\.lzh$")
 _EV_TARGET_RACES = 1500
 
@@ -1653,7 +1687,6 @@ def main():
     metrics_dir = data_dir / "metrics"
     status = _read_status(metrics_dir)
     daily_rows = load_jsonl(metrics_dir / "daily.jsonl")
-    picks_rows = load_jsonl(metrics_dir / "picks.jsonl")
     df = _daily_dataframe(daily_rows)
 
     _render_clock()
@@ -1674,7 +1707,7 @@ def main():
     with tab_acc:
         _render_accuracy(daily_rows, df)
     with tab_ev:
-        _render_ev(daily_rows, df, picks_rows)
+        _render_ev_live(data_dir)
     with tab_ops:
         _render_ops(data_dir, status, df)
 
