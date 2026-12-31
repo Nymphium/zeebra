@@ -1356,6 +1356,10 @@ def _render_ev(daily_rows, df, picks_rows):
             y=alt.Y("cum_profit:Q", title="累積収支（円）"),
             tooltip=[
                 alt.Tooltip("date:T", title="日付", format="%Y-%m-%d"),
+                alt.Tooltip(f"{bets_col}:Q", title="点数", format=",d"),
+                alt.Tooltip(f"{hits_col}:Q", title="的中数", format=",d"),
+                alt.Tooltip(f"{cost_col}:Q", title="購入額（円）", format=",d"),
+                alt.Tooltip(f"{back_col}:Q", title="払戻額（円）", format=",d"),
                 alt.Tooltip("cum_profit:Q", title="累積収支", format="+,d"),
                 alt.Tooltip("cum_roi:Q", title="累積ROI", format=".1%"),
             ],
