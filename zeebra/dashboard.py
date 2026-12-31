@@ -1348,10 +1348,14 @@ def _render_ev(daily_rows, df, picks_rows):
         alt.Chart(active)
         .mark_line(point=True)
         .encode(
-            x=alt.X("date:T", title="日付"),
+            x=alt.X(
+                "date:T",
+                title="日付",
+                axis=alt.Axis(format="%m/%d", tickCount={"interval": "day", "step": 1}, labelOverlap=True),
+            ),
             y=alt.Y("cum_profit:Q", title="累積収支（円）"),
             tooltip=[
-                alt.Tooltip("date:T", title="日付"),
+                alt.Tooltip("date:T", title="日付", format="%Y-%m-%d"),
                 alt.Tooltip("cum_profit:Q", title="累積収支", format="+,d"),
                 alt.Tooltip("cum_roi:Q", title="累積ROI", format=".1%"),
             ],
