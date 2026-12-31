@@ -1398,11 +1398,13 @@ def _with_provisional(daily_rows, picks_rows, data_dir):
         total = len(picks) + pending
         if not total:
             continue
-        daily_rows.append(metric)
-        picks_rows.extend(picks)
+        # 「日次再学習検証」の側は翌朝の daily まで再計算がないので、通知した買い目をそのまま入れる
+        daily_rows.append({**metric, "ev": metric["live"], "ev_by_kind": metric["live_by_kind"]})
+        picks_rows.extend(picks + [{**pick, "source": "ev"} for pick in picks])
         notes.append(
             f"{format_day(day)} は速報です: 買い目 {total} 点のうち {pending} 点が結果待ち。"
-            "レースごとの結果ページで精算していて、翌朝の日次集計で確定値に置き換わります。"
+            "通知した買い目をレースごとの結果ページで精算した値で、どちらの検証ソースにも同じ数字が入ります。"
+            "翌朝の日次集計で確定値に置き換わります。"
         )
     return daily_rows, picks_rows, notes
 

@@ -11,7 +11,7 @@ import streamlit as st
 from streamlit.testing.v1 import AppTest
 
 from zeebra.daily import _write_jsonl
-from zeebra.dashboard import _with_provisional
+from zeebra.dashboard import _daily_dataframe, _with_provisional
 from zeebra.predictions import save_prediction
 from zeebra.schedule import JST
 from zeebra.venue_info import MeetingInfo, RaceDetail
@@ -2008,12 +2008,28 @@ def test_日次集計より新しい日の買い目を速報として足し_点�
 
     assert [row["day"] for row in daily_rows] == ["261230", "261231"]
     assert daily_rows[1]["live"]["back"] == 1500
-    assert [(p["day"], p["venue"], p["back"]) for p in picks_rows[len(_sample_picks()) :]] == [("261231", 1, 1500)]
+    added = picks_rows[len(_sample_picks()) :]
+    assert [(p["day"], p["venue"], p["back"]) for p in added if p["source"] == "live"] == [("261231", 1, 1500)]
     [note] = notes
     assert note == (
         "2026-12-31 は速報です: 買い目 2 点のうち 1 点が結果待ち。"
-        "レースごとの結果ページで精算していて、翌朝の日次集計で確定値に置き換わります。"
+        "通知した買い目をレースごとの結果ページで精算した値で、どちらの検証ソースにも同じ数字が入ります。"
+        "翌朝の日次集計で確定値に置き換わります。"
     )
+
+
+def test_速報の日は日次再学習検証の集計にも同じ数字で足す(tmp_path):
+    _today_data(tmp_path, "20261231")
+
+    daily_rows, picks_rows, _ = _with_provisional([], [], tmp_path)
+
+    [row] = _daily_dataframe(daily_rows).to_dict("records")
+    for field in ("bets", "hits", "cost", "back"):
+        assert row[f"ev_{field}"] == row[f"live_{field}"]
+    assert (row["ev_bets"], row["ev_back"]) == (1, 1500)
+    assert daily_rows[0]["ev_by_kind"] == daily_rows[0]["live_by_kind"]
+    live, ev = ([p for p in picks_rows if p["source"] == source] for source in ("live", "ev"))
+    assert ev == [{**p, "source": "ev"} for p in live] and len(live) == 1
 
 
 def test_日次集計にある日は速報で足さない(tmp_path):
