@@ -257,3 +257,30 @@ def test_load_resultsは同じレースの後の行を返し_壊れた行を飛�
     (tmp_path / "20261231.jsonl").write_text(text)
     assert load_results(tmp_path, "20261231") == {(1, 2): rows[1]}
     assert load_results(tmp_path, "20261230") == {}
+
+
+def test_2連複と拡連複と3連複は_ページが着順どおりに並べていても昇順の組で読む():
+    page = _page(
+        order=(3, 1, 2),
+        payouts=(
+            _payout("2連複", (_boats("3-1", "="), "&yen;100")),
+            _payout("拡連複", (_boats("3-2", "="), "&yen;110")),
+            _payout("3連複", (_boats("3-1-2", "="), "&yen;120")),
+            _payout("2連単", (_boats("3-1"), "&yen;130")),
+            _payout("3連単", (_boats("3-1-2"), "&yen;140")),
+        ),
+    )
+    assert parse_raceresult(page)["payouts"] == {
+        "2連複": {"1-3": 100},
+        "拡連複": {"2-3": 110},
+        "3連複": {"1-2-3": 120},
+        "2連単": {"3-1": 130},
+        "3連単": {"3-1-2": 140},
+    }
+
+
+def test_着順の表に艇番の読めない行があっても_払戻と残りの着順を読む():
+    got = parse_raceresult(_page(order=(4, "", 1), payouts=PAYOUTS))
+    assert got["order"] == [4, 1]
+    assert got["payouts"]["単勝"] == {"4": 150}
+    assert parse_raceresult(_page(order=(4, "12", 1), payouts=PAYOUTS))["order"] == [4, 1]

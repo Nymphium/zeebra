@@ -38,13 +38,15 @@ def parse_raceresult(html):
         for row in rows:
             boats, yen = _BOAT.findall(row), _YEN.search(row)
             if boats and yen:
-                payouts.setdefault(kind, {})["-".join(boats)] = int(yen[1].replace(",", ""))
+                # 精算は組の完全一致で引くので、順不同の券種は買い目と同じ昇順にそろえる
+                ticket = "-".join(sorted(boats) if kind in ("2連複", "拡連複", "3連複") else boats)
+                payouts.setdefault(kind, {})[ticket] = int(yen[1].replace(",", ""))
     if not payouts:
         raise ValueError("払戻金が読めません（結果が出ていません）")
     finish = {}
     for row in _ROW.findall(_table(html, "着")):
         cells = [unicodedata.normalize("NFKC", _text(c)) for c in _CELL.findall(row)]
-        if len(cells) >= 2 and cells[0] in ("1", "2", "3") and cells[1] in "123456":
+        if len(cells) >= 2 and cells[0] in ("1", "2", "3") and cells[1] in tuple("123456"):
             finish.setdefault(cells[0], []).append(int(cells[1]))
     return {
         "order": [boat for rank in "123" for boat in finish.get(rank, [])][:3],
