@@ -21,6 +21,12 @@ from zeebra.schedule import JST, parse_schedule, recorded_keys, run_final, run_s
 PAGE = "<table><tbody><tr><td>締切予定時刻</td><td>15:17</td></tr></tbody></table>" + ODDSTF
 
 
+@pytest.fixture(autouse=True)
+def _no_results(monkeypatch):
+    """結果の取得は別スレッドなので、そのテストでだけ差し替えて動かす。"""
+    monkeypatch.setattr(main, "run_results", lambda *args, **kwargs: None)
+
+
 class Clock:
     def __init__(self, start):
         self.time = start
@@ -167,3 +173,52 @@ def test_追加の時点の行は通知の記録済み判定とevに混ざらな
     save_snapshot(tmp_path / "lead60", "20261230", 24, 1, {"単勝": {"1": 1.5}}, captured_at="2026-12-30T14:17:00+09:00")
     assert load_odds(tmp_path) == {}
     assert recorded_keys(tmp_path, "20261230") == set()
+
+
+def test_recordは結果の取得を始め_確定オッズの取得が終わってから止める(monkeypatch):
+    events, started = [], []
+
+    def fake_results(day, predictions_dir, out_dir, *, stop, wait):
+        started.append((day, predictions_dir, out_dir))
+        wait(5)
+        events.append("results stopped" if stop.is_set() else "results timeout")
+
+    def fake_final(races, out_dir):
+        time.sleep(0.05)
+        events.append("final")
+
+    monkeypatch.setattr(main, "load_program", lambda day, data: PROGRAM)
+    monkeypatch.setattr(main, "_make_on_odds", lambda *args, **kwargs: _on_odds)
+    monkeypatch.setattr(main, "run_schedule", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main, "run_final", fake_final)
+    monkeypatch.setattr(main, "run_results", fake_results)
+
+    main.record("20261230")
+
+    assert started == [("20261230", main.DATA / "predictions", main.DATA / "results")]
+    assert events == ["final", "results stopped"]
+
+
+def test_recordは結果の取得が例外で落ちても5分前の記録と確定オッズの取得を続ける(monkeypatch, capsys):
+    done = []
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("壊れた\nファイル")
+
+    monkeypatch.setattr(main, "run_results", fail)
+    finals = _fake_record(monkeypatch, lambda races, out_dir, **kwargs: done.append(out_dir))
+
+    assert finals == [main.DATA / "odds" / "final"]
+    assert main.DATA / "odds" in done
+    assert "results disabled: RuntimeError: 壊れた ファイル\n" in capsys.readouterr().out
+
+
+def test_resultsコマンドはその日の買い目の結果を1周だけ打ち切りなしで取る(monkeypatch):
+    calls = []
+    monkeypatch.setattr(main, "run_results", lambda *args, **kwargs: calls.append((args, kwargs)))
+
+    main._run_cli(["results", "20261230"])
+
+    assert calls == [
+        (("20261230", main.DATA / "predictions", main.DATA / "results"), {"once": True, "give_up_minutes": None})
+    ]

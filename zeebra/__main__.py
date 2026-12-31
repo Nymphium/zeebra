@@ -1,4 +1,4 @@
-"""python -m zeebra fetch 日数 / daily [評価日数] [取得日数] / backtest / ev / odds YYYYMMDD 場 レース / record [YYYYMMDD] [分前] / final YYYYMMDD / notify [on|off]"""
+"""python -m zeebra fetch 日数 / daily [評価日数] [取得日数] / backtest / ev / odds YYYYMMDD 場 レース / record [YYYYMMDD] [分前] / final YYYYMMDD / results YYYYMMDD / notify [on|off]"""
 
 import os
 import sys
@@ -16,6 +16,7 @@ from zeebra.notify import fit_notifier, notifier, notify_flag, send_discord, set
 from zeebra.odds import fetch_odds
 from zeebra.predictions import save_prediction
 from zeebra.races import _program, load
+from zeebra.results import run_results
 from zeebra.schedule import JST, load_program, parse_schedule, run_final, run_schedule
 from zeebra.tickets import TICKETS, ticket_probs
 
@@ -194,6 +195,13 @@ def _make_on_odds(day, program_text, webhook, lead_minutes=5):
         return None
 
 
+def _record_results(day, stop):
+    try:
+        run_results(day, DATA / "predictions", DATA / "results", stop=stop, wait=stop.wait)
+    except Exception as err:  # noqa: BLE001 - 結果の取得が落ちても、オッズの記録と通知を続ける
+        print(f"results disabled: {type(err).__name__}: {' '.join(str(err).split())}", flush=True)
+
+
 def record(day, lead_minutes=5):
     program_text = load_program(day, DATA)
     races = parse_schedule(program_text, day)
@@ -207,13 +215,17 @@ def record(day, lead_minutes=5):
         for m in SNAPSHOT_LEADS
         if m != lead_minutes
     ]
-    for thread in threads:
+    stop = threading.Event()
+    results = threading.Thread(target=_record_results, args=(day, stop), daemon=True)
+    for thread in [*threads, results]:
         thread.start()
     run_schedule(races, DATA / "odds", lead_minutes=lead_minutes, on_odds=on_odds)
     for thread in threads:
         thread.join()
     # 締切前の取得を遅らせないように、全部終わってから確定オッズを取る
     run_final(races, DATA / "odds" / "final")
+    stop.set()
+    results.join()
 
 
 def _run_cli(argv):
@@ -238,6 +250,8 @@ def _run_cli(argv):
             record(day, int(lead))
         case ["final", day]:
             run_final(parse_schedule(load_program(day, DATA), day), DATA / "odds" / "final")
+        case ["results", day]:
+            run_results(day, DATA / "predictions", DATA / "results", once=True, give_up_minutes=None)
         case ["notify", *rest] if rest in ([], ["on"], ["off"]):
             if rest:
                 set_notify(DATA, rest == ["on"])

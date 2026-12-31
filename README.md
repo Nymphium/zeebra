@@ -11,8 +11,9 @@ uv run python -m zeebra fetch 120   # 昨日までの120日分を data/ に取�
 uv run python -m zeebra daily       # 直近7日の結果取得と、直近14日の ML 精度・EV 検証キャッシュ更新（data/metrics/）。最後に記録開始からの累計を出力し、設定時は Discord にも送る
 uv run python -m zeebra backtest    # 学習と、買い方の比較（2026-08-02以前の成績が data/ に必要）
 uv run python -m zeebra odds 20261229 24 1  # 1レース分の単勝・複勝・2連単・2連複オッズを data/odds/ に追記
-uv run python -m zeebra record      # 当日の各レースの締切5分前にオッズと予測を記録（data/odds/・data/predictions/）し、設定時は Discord に通知。締切60分前・15分前・2分前のオッズも記録する。そのあと確定オッズを data/odds/final/ に記録
+uv run python -m zeebra record      # 当日の各レースの締切5分前にオッズと予測を記録（data/odds/・data/predictions/）し、設定時は Discord に通知。締切60分前・15分前・2分前のオッズも記録する。そのあと確定オッズを data/odds/final/ に記録。あわせて、買い目を出したレースの結果を data/results/ に記録する
 uv run python -m zeebra final 20261230  # その日の確定オッズのうち、未取得のレースを data/odds/final/ に記録
+uv run python -m zeebra results 20261230  # その日の買い目があるレースのうち、結果が未取得のものを data/results/ に記録
 uv run python -m zeebra ev          # 記録したオッズと成績で、通知ルールの買い目を日別に精算
 uv run python -m zeebra notify off  # Discord 通知を止める。on で戻す。引数なしで今の状態を表示
 uv run python -m streamlit run zeebra/dashboard.py  # LAN 内から閲覧できるモニタを起動（http://<ホストIP>:8501）
@@ -24,6 +25,12 @@ uv run pytest
 `record` は起動時に `data/` にある当日より前の成績で締切前モデルを学習し、オッズを記録するたびに予測確率と買い目を `data/predictions/YYYYMMDD.jsonl` に追記する。環境変数 `DISCORD_WEBHOOK_URL` があると、あわせて通知ルールに合う買い目を Discord に送る。公式ページの締切予定が番組表より遅くて取り直すことになった早すぎる記録と、ページの締切を過ぎてから取れた記録は対象にしない。送信に失敗したときは理由を1行出力し、送り直さずに予測ログとオッズの記録を続ける。
 
 `data/notify_off` があるあいだは Discord に送らない（`notify off` で作り、`notify on` で消す）。通知のたびに確かめるので、`record` を動かしたまま切り替えられる。止めているあいだも予測と買い目は `data/predictions/` に残り、`notified` は `false` になる。ダッシュボードのサイドバーのスイッチでも切り替えられる。ダッシュボードには認証がないので、LAN 内の誰でも切り替えられる。
+
+### 当日の結果と速報
+
+`record` は買い目のあるレースだけ、締切の10分後からレース結果ページを取り、`data/results/YYYYMMDD.jsonl`（生ページは `data/results/raw/`）に保存する。取れないときは5分ごとに締切の60分後まで試し直す。取り残した分は `results YYYYMMDD` で取り直せる。
+
+ダッシュボードの「EV・収支」の当日ぶんは、この結果で精算した速報。翌朝の `daily` で確定値に置き換わる。
 
 ### オッズを記録する時点
 
