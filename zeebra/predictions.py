@@ -45,13 +45,16 @@ def save_prediction(
     return record
 
 
-def load_predictions(directory, only_notifiable=True):
-    """directory 配下の *.jsonl から (day(YYMMDD), venue, no) → 予測レコードを読む。同一レースは後勝ち。"""
+def load_predictions(directory, only_notifiable=True, day=None):
+    """directory 配下の *.jsonl から (day(YYMMDD), venue, no) → 予測レコードを読む。同一レースは後勝ち。
+
+    day（YYYYMMDD）を指定すると、その日のファイルだけを読む。
+    """
     out = {}
     directory = Path(directory)
     if not directory.exists():
         return out
-    for path in sorted(directory.glob("*.jsonl")):
+    for path in sorted(directory.glob(f"{day or '*'}.jsonl")):
         with path.open(encoding="utf-8") as f:
             for line in f:
                 if not line.strip():

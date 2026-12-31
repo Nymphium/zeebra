@@ -73,3 +73,11 @@ def test_早すぎる行と締切後の行はデフォルトで読み込みか�
     # only_notifiable=False なら締切後の行も読める
     assert len(load_predictions(tmp_path, only_notifiable=False)) == 2
     assert json.loads((tmp_path / "20261230.jsonl").read_text().splitlines()[0])["no"] == 1
+
+
+def test_日を渡すとその日のファイルだけを読む(tmp_path):
+    for day in ("20261230", "20261231"):
+        save_prediction(tmp_path, day, 24, 1, [0.5, 0.1, 0.1, 0.1, 0.1, 0.1], [])
+    # 保存した時刻に締切がないので、どちらも通知の対象
+    assert list(load_predictions(tmp_path, day="20261231")) == [("261231", 24, 1)]
+    assert load_predictions(tmp_path, day="20261229") == {}
