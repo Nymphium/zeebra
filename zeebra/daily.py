@@ -7,6 +7,7 @@ import urllib.error
 import urllib.request
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -198,6 +199,43 @@ def _tally_by_kind(pick_rows):
         bucket["cost"] += int(row["yen"])
         bucket["back"] += int(row["back"])
     return by_kind
+
+
+def provisional_day(day, predictions, results):
+    """当日ぶんの速報。結果のあるレースの買い目を精算し、(日次の行, 買い目の明細, 結果待ちの点数) を返す。
+
+    day は YYMMDD。predictions は (day, 場, レース) → 予測の行、results は (場, レース) → 結果の行。
+    """
+    totals, pick_rows, pending = [], [], 0
+    for (pred_day, venue, no), pred in sorted(predictions.items()):
+        picks = pred.get("picks") or []
+        if pred_day != day or not picks:
+            continue
+        result = results.get((venue, no))
+        if result is None:
+            pending += len(picks)
+            continue
+        race = SimpleNamespace(
+            venue=venue,
+            no=no,
+            order=tuple(result["order"]),
+            void=frozenset(result["void"]),
+            payouts={
+                kind: {tuple(map(int, ticket.split("-"))): yen for ticket, yen in tickets.items()}
+                for kind, tickets in result["payouts"].items()
+            },
+        )
+        rows = _pick_rows(day, race, picks, "live")
+        totals.append(_race_totals(rows))
+        pick_rows.extend(rows)
+    metric = {
+        "day": day,
+        "provisional": True,
+        "live_races": len(totals),
+        "live": summarize(totals),
+        "live_by_kind": _tally_by_kind(pick_rows),
+    }
+    return metric, pick_rows, pending
 
 
 def fit_full(train):

@@ -21,8 +21,10 @@ from zeebra.daily import (
     fetch_recent,
     format_cumulative,
     load_jsonl,
+    provisional_day,
     update_daily_metrics,
 )
+from zeebra.dashboard import _daily_dataframe
 from zeebra.predictions import load_predictions, save_prediction
 from zeebra.races import Race
 from zeebra.schedule import JST
@@ -534,3 +536,37 @@ def test_dailyは累計の送信に失敗しても1行出力して正常に終�
 
     _run_daily(tmp_path, monkeypatch, [_pick("ev", 500, 1.6, 1150)], fail)
     assert "summary notify error: RuntimeError: discord down\n" in capsys.readouterr().out
+
+
+def _provisional():
+    def pick(kind, ticket, yen):
+        return {"kind": kind, "ticket": ticket, "yen": yen, "prob": 0.4, "odds": 3.0, "ev": 1.2}
+
+    predictions = {
+        ("261231", 1, 1): {"picks": [pick("2連単", "1-2", 300), pick("2連単", "1-4", 200), pick("2連複", "2-3", 100)]},
+        ("261231", 1, 2): {"picks": [pick("2連単", "1-2", 500), pick("2連複", "1-2", 100)]},
+        ("261231", 1, 3): {"picks": []},
+        ("261230", 1, 1): {"picks": [pick("2連単", "1-2", 100)]},
+    }
+    results = {(1, 1): {"order": [1, 2, 4], "void": [3], "payouts": {"2連単": {"1-2": 450}}}}
+
+    return provisional_day("261231", predictions, results)
+
+
+def test_provisional_dayは結果のあるレースの買い目を精算し_結果のないレースは結果待ちに数える():
+    metric, picks, pending = _provisional()
+
+    assert [(p["ticket"], p["hit"], p["void"], p["back"], p["source"]) for p in picks] == [
+        ("1-2", True, False, 1350, "live"),
+        ("1-4", False, False, 0, "live"),
+        ("2-3", False, True, 100, "live"),
+    ]
+    assert pending == 2
+    assert (metric["day"], metric["provisional"], metric["live_races"]) == ("261231", True, 1)
+    assert metric["live_by_kind"]["2連単"] == {"bets": 2, "hits": 1, "cost": 500, "back": 1350}
+
+
+def test_provisional_dayの日次の行はダッシュボードのライブの列に入る():
+    metric, _, _ = _provisional()
+    [row] = _daily_dataframe([metric]).to_dict("records")
+    assert (row["live_bets"], row["live_hits"], row["live_cost"], row["live_back"]) == (3, 1, 600, 1450)
