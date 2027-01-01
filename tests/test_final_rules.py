@@ -10,6 +10,7 @@ from experiments.final_rules import (
     band,
     choose_rule,
     choose_weight,
+    exacta_win,
     lead_rows,
     lead_stats,
     market_probs,
@@ -17,6 +18,7 @@ from experiments.final_rules import (
     overlap,
     settle,
     split_days,
+    split_picks,
 )
 from zeebra.tickets import TICKETS
 
@@ -132,3 +134,29 @@ def test_重なりは同じレースの同じ艇の数():
     a = {("261230", 1, 1, 0), ("261230", 1, 1, 1), ("261230", 1, 2, 0)}
     b = {("261230", 1, 1, 0), ("261230", 1, 2, 1), ("261230", 2, 2, 0)}
     assert overlap(a, b) == 1
+
+
+def test_2連単のオッズから逆算した1着の確率は合計1で_安い艇の確率が上がる():
+    base = exacta_win(odds_of([20.0] * 30, "2連単"))
+    cheap = exacta_win(odds_of([10.0 if t[0] == 1 else 20.0 for t in TICKETS["2連単"]], "2連単"))
+    assert base.sum() == pytest.approx(1)
+    assert cheap.sum() == pytest.approx(1)
+    assert cheap[0] > base[0]
+    assert (cheap[1:] < base[1:]).all()
+
+
+def test_2連単の組が欠けるか0のオッズがあれば1着の確率は作らない():
+    assert exacta_win(odds_of([20.0] * 29, "2連単")) is None
+    assert exacta_win(odds_of([20.0] * 29 + [0.0], "2連単")) is None
+
+
+def test_2着が残りから等確率なら_逆算で元の1着の確率に戻る():
+    p = np.array([0.4, 0.2, 0.15, 0.1, 0.1, 0.05])
+    odds = odds_of([0.75 / (p[i - 1] / 5) for i, _ in TICKETS["2連単"]], "2連単")
+    assert np.allclose(exacta_win(odds), p)
+
+
+def test_買い目を両方と片方だけに分ける():
+    a = {("261230", 1, 1, 0), ("261230", 1, 2, 0)}
+    b = {("261230", 1, 1, 0), ("261230", 1, 3, 0)}
+    assert split_picks(a, b) == ({("261230", 1, 1, 0)}, {("261230", 1, 2, 0)}, {("261230", 1, 3, 0)})

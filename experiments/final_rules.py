@@ -1,8 +1,9 @@
 """締切の時点で確定オッズが分かるとした場合に儲かる買い方があるかを、前半で選んで後半で1回だけ評価する。
 
-python -m experiments.final_rules data --since 20261216 --until 20261231 [--lead]
+python -m experiments.final_rules data --since 20261216 --until 20261231 [--lead | --cross]
 
 --lead は、単勝を締切前のオッズで選んで払戻で精算した表だけを出す。
+--cross は、2連単のオッズから逆算した1着の確率を今のモデルと比べる表だけを出す。
 """
 
 import argparse
@@ -143,23 +144,58 @@ def overlap(a, b):
     return len(a & b)
 
 
-def lead_report(data, finals, races, win, weight):
-    """表4。races はすべて確定の行があるレース、win はその1着確率。weight は混合の重み。"""
-    days = sorted(
+def split_picks(a, b):
+    """(両方, a だけ, b だけ)。"""
+    return a & b, a - b, b - a
+
+
+def exacta_win(odds):
+    """2連単の全組のオッズから逆算した1着の確率。組がそろわなければ None。"""
+    q = market_probs(odds, "2連単")
+    return None if q is None else np.bincount([i - 1 for i, _ in TICKETS["2連単"]], weights=q, minlength=6)
+
+
+def _lead_days(data, races):
+    """races の日のうち、締切前のオッズのファイルがある日。"""
+    return sorted(
         d
         for d in {r.day for r in races}
         if any((Path(data) / "odds" / sub / f"20{d}.jsonl").exists() for _, _, sub in POINTS)
     )
+
+
+def _point_rows(data, finals, days):
+    """時点の名前 → (day, 場, レース) → 行。最後の「確定」は finals そのもの。"""
+    for name, target, sub in POINTS:
+        paths = (Path(data) / "odds" / sub / f"20{d}.jsonl" for d in days)
+        yield name, lead_rows([row for path in paths for row in load_jsonl(path)], finals, target)
+    yield "確定", finals
+
+
+def _final_win_odds(row):
+    return np.array([float(row["odds"].get("単勝", {}).get(_key(t)) or 0) for t in TICKETS["単勝"]])
+
+
+LEAD_HEADER = ["買い方", "時点", "レース数", "点数", "的中数", "購入額", "払戻額", "回収率", "確定÷時点の中央値"]
+LEAD_HEADER += ["確率×時点オッズ 平均", "確率×確定オッズ 平均", "確定で選んだ買い目との重なり"]
+
+
+def _lead_cells(source, name, r, baseline):
+    return [source, name, r["races"], r["bets"], r["hits"], r["cost"], r["back"], roi(r), f"{r['ratio']:.3f}"] + [
+        f"{r['ev_at']:.3f}",
+        f"{r['ev_final']:.3f}",
+        overlap(r["picks"], baseline),
+    ]
+
+
+def lead_report(data, finals, races, win, weight):
+    """表4。races はすべて確定の行があるレース、win はその1着確率。weight は混合の重み。"""
+    days = _lead_days(data, races)
     keys = [(r.day, r.venue, r.no) for r in races]
 
     # 時点 → [(レース, 1着確率, 市場の確率, その時点のオッズ, 確定オッズ)]
     points, counts = {}, []
-    for name, target, sub in (*POINTS, ("確定", None, "final")):
-        if target is None:
-            rows = finals
-        else:
-            paths = (Path(data) / "odds" / sub / f"20{d}.jsonl" for d in days)
-            rows = lead_rows([row for path in paths for row in load_jsonl(path)], finals, target)
+    for name, rows in _point_rows(data, finals, days):
         items = points[name] = []
         found = 0
         for race, key, p in zip(races, keys, win):
@@ -169,8 +205,7 @@ def lead_report(data, finals, races, win, weight):
             at = _odds_array(rows[key]["odds"], "単勝")
             if at is None:
                 continue
-            final = np.array([float(finals[key]["odds"].get("単勝", {}).get(_key(t)) or 0) for t in TICKETS["単勝"]])
-            items.append((race, p, market_probs(rows[key]["odds"], "単勝"), at, final))
+            items.append((race, p, market_probs(rows[key]["odds"], "単勝"), at, _final_win_odds(finals[key])))
         counts.append([name, found, len(items)])
 
     print("# 締切前のオッズで単勝を選び、払戻で精算した場合\n")
@@ -186,15 +221,9 @@ def lead_report(data, finals, races, win, weight):
     for source, rule in LEAD_RULES.items():
         baseline = stats("確定", source, *rule)["picks"]
         for name in points:
-            r = stats(name, source, *rule)
-            rows.append(
-                [source, name, r["races"], r["bets"], r["hits"], r["cost"], r["back"], roi(r), f"{r['ratio']:.3f}"]
-                + [f"{r['ev_at']:.3f}", f"{r['ev_final']:.3f}", overlap(r["picks"], baseline)]
-            )
+            rows.append(_lead_cells(source, name, stats(name, source, *rule), baseline))
     print("## 表4a: 単勝、締切前のオッズで選んで払戻で精算\n")
-    header = ["買い方", "時点", "レース数", "点数", "的中数", "購入額", "払戻額", "回収率", "確定÷時点の中央値"]
-    header += ["確率×時点オッズ 平均", "確率×確定オッズ 平均", "確定で選んだ買い目との重なり"]
-    print(table(header, rows))
+    print(table(LEAD_HEADER, rows))
 
     rows = []
     for min_prob in MIN_PROBS:
@@ -208,7 +237,106 @@ def lead_report(data, finals, races, win, weight):
     print(table(["下限", "しきい値", "5分前 点数", "5分前 回収率", "2分前 点数", "2分前 回収率"], rows))
 
 
-def main(data, since, until, lead=False):
+RULE_HEADER = ["券種", "確率", "下限", "しきい値", "前半 点数", "前半 的中", "前半 回収率"]
+RULE_HEADER += ["後半 点数", "後半 的中", "後半 購入額", "後半 払戻額", "後半 回収率"]
+
+
+def rule_row(kind, source, grid):
+    """(下限, しきい値) → (前半, 後半) から前半で1組選び、(表の行, 選んだ組か None) を返す。"""
+    best = choose_rule({k: a for k, (a, _) in grid.items()})
+    if best is None:
+        return [kind, source, "該当なし"] + ["-"] * 9, None
+    a, b = grid[best]
+    cells = [kind, source, *best, a["bets"], a["hits"], roi(a)]
+    return cells + [b["bets"], b["hits"], b["cost"], b["back"], roi(b)], best
+
+
+def cross_report(data, finals, races, win, in_first, void):
+    """表5。races はすべて確定の行があるレース、win はその1着確率。"""
+    keys = [(r.day, r.venue, r.no) for r in races]
+    odds = [_odds_array(finals[k]["odds"], "単勝") for k in keys]
+    implied = [exacta_win(finals[k]["odds"]) for k in keys]
+    index = [n for n in range(len(races)) if odds[n] is not None and implied[n] is not None]
+    kept, first = [races[n] for n in index], in_first[index]
+    model, odds = win[index], np.array([odds[n] for n in index])
+    exacta = np.array([implied[n] for n in index])
+    market = (1 / odds) / (1 / odds).sum(1, keepdims=True)
+    hit = np.array([TICKETS["単勝"].index(next(iter(r.payouts["単勝"]))) for r in kept])
+    choose, score = first & ~void[index], ~first & ~void[index]
+    w = choose_weight(model[choose], exacta[choose], hit[choose])
+    blend = mix(model, exacta, w)
+
+    print("# 単勝の1着の確率を、今のモデルと2連単の市場で比べる\n")
+    print(f"- 対象のレース数: 前半 {first.sum()} / 後半 {(~first).sum()}")
+    print(f"- 単勝か2連単の全組がそろわず除いたレース数: {len(races) - len(index)}")
+
+    sources = {"単勝の市場": market, "今のモデル": model, "2連単の市場": exacta, "混合": blend}
+    losses = {name: _losses(p[score], hit[score]) for name, p in sources.items()}
+    print("\n## 表5a: 当たった艇の対数損失（後半の日）\n")
+    cells = [int(score.sum()), *(f"{v.mean():.4f}" for v in losses.values()), w]
+    print(table(["レース数", *sources, "混合の w（今のモデル）"], [cells]))
+    pairs = (("今のモデル", "2連単の市場"), ("混合", "2連単の市場"), ("2連単の市場", "単勝の市場"))
+    print(table(["差", "平均 ±95%"], [[f"{a} − {b}", diff(losses[a], losses[b])] for a, b in pairs]))
+
+    probs = {"今のモデル": model, "2連単の市場": exacta, "混合（今 × 2連単の市場）": blend}
+    rows, chosen = [], {}
+    for name, p in probs.items():
+        grid = {}
+        for mp in MIN_PROBS:
+            for ev in MIN_EVS:
+                settled = np.array([settle(r, "単勝", q, o, mp, ev) for r, q, o in zip(kept, p, odds)])
+                grid[mp, ev] = summarize(settled[first]), summarize(settled[~first])
+        row, chosen[name] = rule_row("単勝", name, grid)
+        rows.append(row)
+    print("## 表5b: 単勝を確定オッズで選んで買った場合\n")
+    print(table(RULE_HEADER, rows))
+
+    print("## 表5c: 買い目の重なり（後半の日）\n")
+    names = ("今のモデル", "2連単の市場")
+    if any(chosen[n] is None for n in names):
+        print("該当なし\n")
+    else:
+        later = [n for n in range(len(kept)) if not first[n]]
+        picks = [
+            {(n, int(b)) for n in later for b in _choose(probs[name][n], odds[n], *chosen[name])} for name in names
+        ]
+        rows = []
+        for label, group in zip(("両方が選んだ", "今のモデルだけ", "2連単の市場だけ"), split_picks(*picks)):
+            settled = [
+                settle_picks(kept[n], [{"kind": "単勝", "ticket": str(b + 1), "yen": 100} for m, b in group if m == n])
+                for n in later
+            ]
+            r = summarize(settled)
+            rows.append([label, r["bets"], r["hits"], r["cost"], r["back"], roi(r)])
+        print(table(["組", "点数", "的中数", "購入額", "払戻額", "回収率"], rows))
+
+    print("## 表5d: 締切前のオッズで選んだ場合（2連単のオッズから逆算した1着の確率）\n")
+    rule = chosen["2連単の市場"]
+    if rule is None:
+        print("該当なし")
+        return
+    days = _lead_days(data, races)
+    points, counts = {}, []
+    for name, rows in _point_rows(data, finals, days):
+        items = points[name] = []
+        found = 0
+        for race, key in zip(races, keys):
+            if race.day not in days or key not in rows:
+                continue
+            found += 1
+            at, p = _odds_array(rows[key]["odds"], "単勝"), exacta_win(rows[key]["odds"])
+            if at is not None and p is not None:
+                items.append((race, p, at, _final_win_odds(finals[key])))
+        counts.append([name, found, len(items), found - len(items)])
+    print(f"- 対象の日: {', '.join('20' + d for d in days)}")
+    print(f"- 下限 {rule[0]}、しきい値 {rule[1]}\n")
+    print(table(["時点", "行があったレース", "使ったレース", "全組がそろわず除いたレース"], counts))
+    baseline = lead_stats(points["確定"], *rule)["picks"]
+    rows = [_lead_cells("2連単の市場", n, lead_stats(items, *rule), baseline) for n, items in points.items()]
+    print(table(LEAD_HEADER, rows))
+
+
+def main(data, since, until, lead=False, cross=False):
     since, until = since[2:], until[2:]
     races = load(data)
     train = [r for r in races if r.day < since]
@@ -233,6 +361,10 @@ def main(data, since, until, lead=False):
         q = (1 / odds) / (1 / odds).sum(1, keepdims=True)
         hit = np.array([TICKETS[kind].index(next(iter(test[n].payouts[kind]))) for n in index])
         used[kind] = index, odds, q, hit
+
+    if cross:
+        cross_report(data, finals, test, win, in_first, void)
+        return
 
     if lead:
         index, _, q, hit = used["単勝"]
@@ -292,20 +424,12 @@ def main(data, since, until, lead=False):
             grid = {(mp, ev): halves(kind, settled(kind, source, mp, ev)) for mp in MIN_PROBS for ev in MIN_EVS}
             for (mp, ev), (a, b) in grid.items():
                 grid_rows.append([kind, source, mp, ev, a["bets"], roi(a), b["bets"], roi(b)])
-            best = choose_rule({k: a for k, (a, _) in grid.items()})
-            if best is None:
-                chosen_rows.append([kind, source, "該当なし"] + ["-"] * 9)
-                continue
-            a, b = grid[best]
-            seconds.append(b)
-            chosen_rows.append(
-                [kind, source, *best, a["bets"], a["hits"], roi(a)]
-                + [b["bets"], b["hits"], b["cost"], b["back"], roi(b)]
-            )
+            row, best = rule_row(kind, source, grid)
+            chosen_rows.append(row)
+            if best is not None:
+                seconds.append(grid[best][1])
     print("## 表2a: 前半で選んだしきい値を後半で評価\n")
-    header = ["券種", "確率", "下限", "しきい値", "前半 点数", "前半 的中", "前半 回収率"]
-    header += ["後半 点数", "後半 的中", "後半 購入額", "後半 払戻額", "後半 回収率"]
-    print(table(header, chosen_rows))
+    print(table(RULE_HEADER, chosen_rows))
 
     rows = []
     for kind in ("2連単", "2連複"):
@@ -349,6 +473,8 @@ if __name__ == "__main__":
     parser.add_argument("data")
     parser.add_argument("--since", required=True, help="YYYYMMDD")
     parser.add_argument("--until", required=True, help="YYYYMMDD")
-    parser.add_argument("--lead", action="store_true", help="締切前のオッズで単勝を選ぶ表だけを出す")
+    only = parser.add_mutually_exclusive_group()
+    only.add_argument("--lead", action="store_true", help="締切前のオッズで単勝を選ぶ表だけを出す")
+    only.add_argument("--cross", action="store_true", help="2連単の市場と比べる表だけを出す")
     args = parser.parse_args()
-    main(args.data, args.since, args.until, args.lead)
+    main(args.data, args.since, args.until, args.lead, args.cross)
