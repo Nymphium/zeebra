@@ -10,8 +10,11 @@ from experiments.final_rules import (
     band,
     choose_rule,
     choose_weight,
+    lead_rows,
+    lead_stats,
     market_probs,
     mix,
+    overlap,
     settle,
     split_days,
 )
@@ -98,3 +101,34 @@ def test_前半と後半に分け_奇数なら前半が1日多い(n, first):
 def test_帯の境目の値は上の帯に入る():
     labels = ODDS_BANDS[1]
     assert [labels[band(v)] for v in (1.9, 2.0, 5.0, 99.9, 100.0)] == ["<2", "2–5", "5–10", "50–100", "100+"]
+
+
+def row(captured, odds="x", day="20261230"):
+    return {"day": day, "venue": 1, "no": 2, "captured_at": f"2026-12-30T{captured}+09:00", "odds": odds}
+
+
+def test_締切の狙いの分数の前後2分に取れた行だけを使い_後の行を採る():
+    finals = {("261230", 1, 2): row("12:10:00") | {"page_deadline": "12:00"}}
+    key = ("261230", 1, 2)
+    assert lead_rows([row("11:52:00"), row("11:58:00")], finals, 5) == {}
+    picked = lead_rows([row("11:54:00", "先"), row("11:56:00", "後"), row("11:58:00")], finals, 5)
+    assert picked[key]["odds"] == "後"
+    assert lead_rows([row("11:55:00", day="20261231")], finals, 5) == {}
+
+
+def test_選ぶのはその時点のオッズで精算は払戻():
+    race = SimpleNamespace(day="261230", venue=1, no=2, void=frozenset(), payouts={"単勝": {(1,): 210}})
+    probs = np.array([0.5, 0.1, 0.1, 0.1, 0.1, 0.1])
+    at, final = np.full(6, 1.0), np.full(6, 1.0)
+    at[0], final[0] = 3.0, 2.1  # 期待値は時点で1.5、確定で1.05
+    r = lead_stats([(race, probs, at, final)], 0.2, 1.3)
+    assert (r["bets"], r["hits"], r["cost"], r["back"]) == (1, 1, 100, 210)
+    assert r["ratio"] == pytest.approx(0.7)
+    assert (r["ev_at"], r["ev_final"]) == pytest.approx((1.5, 1.05))
+    assert r["picks"] == {("261230", 1, 2, 0)}
+
+
+def test_重なりは同じレースの同じ艇の数():
+    a = {("261230", 1, 1, 0), ("261230", 1, 1, 1), ("261230", 1, 2, 0)}
+    b = {("261230", 1, 1, 0), ("261230", 1, 2, 1), ("261230", 2, 2, 0)}
+    assert overlap(a, b) == 1
