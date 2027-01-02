@@ -99,6 +99,10 @@ Discord 通知を使う場合は `~/.config/zeebra/env` に `DISCORD_WEBHOOK_URL
 - 自分の購入でオッズが下がる影響は計算に入れていない。
 - 取得したデータは BOATRACE 公式サイトの著作物なので、再配布しない（`data/` は git の管理外）。
 
+## 決定の記録
+
+決めたこと、試したこと、しなかったことは [決定の記録](docs/adrs/index.md) にある。
+
 ## 開発環境
 
 nix flake の devShell が Python、uv、7z を提供する（x86_64-linux のみ）。
