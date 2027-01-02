@@ -90,17 +90,37 @@ def test_買い目が足りないしきい値は選ばない():
     assert choose_threshold(history, "単勝", "261201") is None  # 当日は使わない
 
 
+def summary(bets=100, hits=50, roi=0.8, margin=0.1):
+    return {"bets": bets, "hits": hits, "roi": roi, "margin": margin}
+
+
 @pytest.mark.parametrize(
-    ("bets", "roi", "margin", "expected"),
+    ("roi", "margin", "expected"),
     [
-        (100, 0.8, 0.1001, "まだ"),
-        (100, 0.8, 0.1, "儲からない"),
-        (100, 1.1, 0.1, "100%と区別できない"),
-        (100, 0.9, 0.1, "100%と区別できない"),
-        (100, 1.2, 0.1, "儲かる"),
-        (1, 0.0, 0.0, "まだ"),  # 幅が0は、的中がないなどで推定できていない
-        (0, 0.0, 0.0, "まだ"),
+        (0.8, 0.1001, "まだ（幅が基準より広い）"),
+        (0.8, 0.1, "儲からない"),
+        (1.1, 0.1, "100%と区別できない"),
+        (0.9, 0.1, "100%と区別できない"),
+        (1.2, 0.1, "儲かる"),
     ],
 )
-def test_判定(bets, roi, margin, expected):
-    assert judge({"bets": bets, "roi": roi, "margin": margin}) == expected
+def test_判定(roi, margin, expected):
+    assert judge(summary(roi=roi, margin=margin), 0) == expected
+
+
+@pytest.mark.parametrize(("bets", "hits"), [(100, 9), (100, 91), (0, 0)])
+def test_当たりか外れが足りなければ幅が基準以内でもまだ(bets, hits):
+    assert judge(summary(bets, hits), 0) == "まだ（当たり・外れの回数が足りない）"
+
+
+def test_当たりと外れがちょうど10回で判定する():
+    assert judge(summary(20, 10), 0) == "儲からない"
+
+
+def test_返還は当たりにも外れにも数えない():
+    assert judge(summary(20, 10), 1) == "まだ（当たり・外れの回数が足りない）"
+    assert judge(summary(21, 10), 1) == "儲からない"
+
+
+def test_両方足りなければ理由を2つ出す():
+    assert judge(summary(5, 5, margin=0.5), 0) == "まだ（当たり・外れの回数が足りない、幅が基準より広い）"

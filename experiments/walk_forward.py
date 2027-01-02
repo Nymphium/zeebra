@@ -2,7 +2,7 @@
 
 python -m experiments.walk_forward data --history-since 20261106 --until 20270101
 
---history-since は確定オッズがそろっている最初の日。回収率の95%幅が WIDTH 以内になった日で判定を固定する。
+--history-since は確定オッズがそろっている最初の日。当たりと外れがどちらも MIN_EACH 回以上で、回収率の95%幅が WIDTH 以内になった最初の日に判定を固定する。
 """
 
 import argparse
@@ -30,6 +30,7 @@ from zeebra.races import load
 from zeebra.tickets import _WINS, TICKETS
 
 WIDTH = 0.10  # 回収率の95%幅がこれ以内になったら判定する
+MIN_EACH = 10  # 当たりと外れがこの回数に満たないうちは、幅が狭く見えるので判定しない
 THRESHOLDS = (0.5, 0.6, 0.7, 0.8, 0.9)  # 1号艇の q のしきい値の候補
 NOTIFY = "今の通知ルール"
 LANE1 = {"1号艇の単勝": "単勝", "1号艇の複勝": "複勝"}
@@ -150,11 +151,17 @@ def final_value(row, pick):
     return float(odds) * sum(p for order, p in zip(TICKETS["2連単"], exacta) if _WINS[pick["kind"]](ticket, order))
 
 
-def judge(summary):
-    # 幅が0は、的中がないなどで推定できていないので判定しない
+def judge(summary, refunds):
+    """refunds は返還になった買い目の数。当たりにも外れにも数えない。"""
+    # round は浮動小数の誤差で境界がずれないようにするため
     margin = round(summary["margin"], 9)
-    if not summary["bets"] or not margin or margin > WIDTH:
-        return "まだ"
+    reasons = []
+    if min(summary["hits"], summary["bets"] - summary["hits"] - refunds) < MIN_EACH:
+        reasons.append("当たり・外れの回数が足りない")
+    if margin > WIDTH:
+        reasons.append("幅が基準より広い")
+    if reasons:
+        return f"まだ（{'、'.join(reasons)}）"
     if round(summary["roi"] - margin, 9) > 1:
         return "儲かる"
     if round(summary["roi"] + margin, 9) < 1:
@@ -178,11 +185,13 @@ def main(data, history_since, until):
     print(f"# 締切5分前に選ぶ買い方の積み上げ (〜20{until})\n")
     print(f"- 評価した日: {', '.join('20' + d for d in days)}")
     print(f"- 過去の確定オッズ: 20{min(k[0] for k in finals)} から")
-    print(f"- 判定の基準: 回収率の95%幅が {WIDTH:.0%} 以内になった日で固定する\n")
+    print(
+        f"- 判定の基準: 当たりと外れが各{MIN_EACH}回以上で、回収率の95%幅が {WIDTH:.0%} 以内になった最初の日に固定する\n"
+    )
 
     totals, daily = [], []
     for way in WAYS:
-        seen, evs, missing, hit_days, verdict, days_used = [], [], 0, 0, "まだ", 0
+        seen, evs, missing, hit_days, refunds, fixed, days_used = [], [], 0, 0, 0, None, 0
         for record in (r for r in records if r["way"] == way):
             day, value = record["day"], record["value"]
             settled = [s for _, _, s in record["races"] if s is not None]
@@ -190,6 +199,7 @@ def main(data, history_since, until):
                 if result is None:
                     continue
                 for pick in picks:
+                    refunds += bool(results[key].void.intersection(map(int, pick["ticket"].split("-"))))
                     ev = final_value(finals[key], pick) if key in finals else None
                     if ev is None:
                         missing += 1
@@ -198,18 +208,31 @@ def main(data, history_since, until):
             days_used += way == NOTIFY or value is not None
             hit_days += bool(settled)
             seen += settled
-            if verdict == "まだ" and judge(summarize(seen)) != "まだ":
-                verdict = f"{judge(summarize(seen))}（20{day}に確定）"
+            verdict = judge(summarize(seen), refunds)
+            if fixed is None and not verdict.startswith("まだ"):
+                fixed = f"{verdict}（20{day}に確定）"
             r = summarize(settled)
             shown = "-" if value is None else value
             daily.append(["20" + day, way, shown, r["bets"], r["hits"], r["cost"], r["back"]])
         r = summarize(seen)
         totals.append(
-            [way, days_used, len(seen), r["bets"], r["hits"], r["cost"], r["back"]]
-            + [roi(r) if r["bets"] else "-", f"{np.mean(evs):.3f}" if evs else "-", missing, verdict]
+            [way, days_used, len(seen), r["bets"], r["hits"], r["bets"] - r["hits"] - refunds, refunds]
+            + [r["cost"], r["back"]]
+            + [roi(r) if r["bets"] else "-", f"{np.mean(evs):.3f}" if evs else "-", missing, fixed or judge(r, refunds)]
         )
     print("## 表1: 買い方ごとの累計\n")
-    header = ["買い方", "日数", "買い目のあったレース数", "点数", "的中数", "購入額", "払戻額", "回収率"]
+    header = [
+        "買い方",
+        "日数",
+        "買い目のあったレース数",
+        "点数",
+        "的中数",
+        "外れ",
+        "返還",
+        "購入額",
+        "払戻額",
+        "回収率",
+    ]
     print(table([*header, "確定で見た期待値の平均", "確定オッズがなく除いた点数", "判定"], totals))
     print("## 表2: 日ごと\n")
     daily.sort(key=lambda row: (row[0], WAYS.index(row[1])))
